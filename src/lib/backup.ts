@@ -7,8 +7,10 @@ import { todayKey } from "./format.ts";
  * A copy of everything, as one JSON file the user keeps.
  *
  * `records` is the live data and is what a restore reads. `originals` is the
- * untouched text of the old storage keys, damaged or not, so that even
- * something this version cannot read leaves the device intact.
+ * untouched text of the old storage keys, and `unreadable` the records that
+ * could only be read in part, exactly as they were saved. Neither is used by a
+ * restore: they are there so that even something this version cannot read
+ * leaves the device intact.
  */
 export interface BackupFile {
   app: "ironlog";
@@ -16,15 +18,20 @@ export interface BackupFile {
   savedAt: string;
   records: { id: string; value: unknown }[];
   originals: Record<string, string>;
+  unreadable: { id: string; value: unknown }[];
 }
 
-export function buildBackup(records: BackupFile["records"], read: ReadRaw = readLocal): BackupFile {
+export function buildBackup(
+  records: BackupFile["records"],
+  unreadable: BackupFile["unreadable"],
+  read: ReadRaw = readLocal,
+): BackupFile {
   const originals: Record<string, string> = {};
   for (const key of ORIGINAL_KEYS) {
     const raw = read(key);
     if (raw !== null) originals[key] = raw;
   }
-  return { app: "ironlog", format: 1, savedAt: new Date().toISOString(), records, originals };
+  return { app: "ironlog", format: 1, savedAt: new Date().toISOString(), records, originals, unreadable };
 }
 
 export type ReadBackup =
@@ -57,7 +64,7 @@ export function readBackup(text: string): ReadBackup {
 
   const records: BackupFile["records"] = [];
   const meta: Record<string, unknown> = {};
-  let skipped = 0;
+  let skipped = Array.isArray(raw.unreadable) ? raw.unreadable.length : 0;
   for (const item of raw.records) {
     if (!isObject(item) || typeof item.id !== "string") {
       skipped++;

@@ -1,4 +1,4 @@
-import { copyForward, migrationAvailable, runMigration } from "./migrate.ts";
+import { migrationAvailable, planCopyForward, runMigration } from "./migrate.ts";
 import { MemoryBackend, RecordStore } from "./records.ts";
 import type { DayLog } from "./types.ts";
 import type { FoodDay, FoodGoals } from "./food.ts";
@@ -18,10 +18,16 @@ const reader = (saved: Saved) => (key: string) =>
 
 async function start(saved: Saved, backend = new MemoryBackend()) {
   const read = reader(saved);
-  const store = await RecordStore.open(backend);
-  const copied = copyForward(store, read);
-  const ok = await copied.saved;
-  return { backend, store, read, ok, damaged: copied.damaged };
+  let damaged: string[] = [];
+  const store = await RecordStore.open(backend, {
+    copy: (getMeta) => {
+      const found = planCopyForward(getMeta, read);
+      damaged = found.damaged;
+      return found.plan;
+    },
+  });
+  const ok = await store.flush();
+  return { backend, store, read, ok, damaged };
 }
 
 const NEW_DAY = {
@@ -121,6 +127,44 @@ const LEGACY: Saved = {
 }
 
 {
+  // That tab and this version both go on from the same copy.
+  const day = (over: Saved = {}, sets: unknown[] = [NEW_DAY.sets[0]]) => ({ ...NEW_DAY, ...over, sets });
+  const heavier = { ...NEW_DAY.sets[0], weight: 115 };
+  const saved = (days: Saved, water: number, custom: unknown[]): Saved => ({
+    "ironlog.days": days,
+    "ironlog.food.v1": { foods: [], days: { "2026-10-01": { entries: [], water, bw: null, cans: 0 } }, goal: {}, removedFoods: [] },
+    "ironlog.custom": custom,
+  });
+  const sled = { id: "cx-sled", name: "Sled", group: "Other", isCustom: true };
+  const { backend, store } = await start(saved({ "2026-10-01": day(), "2026-10-02": day(), "2026-10-04": day() }, 500, [sled]));
+  store.update<DayLog>("workout/2026-10-02", (d) => ({ ...d, sets: d.sets.map((x) => ({ ...x, weight: 95 })) }));
+  store.update<FoodDay>("food/2026-10-01", (d) => ({ ...d, water: d.water + 250 }));
+  await store.flush();
+
+  const changed = saved({ "2026-10-01": day({}, [heavier]), "2026-10-02": day({}, [heavier]), "2026-10-04": day({}, []) }, 750, []);
+  const again = await start(changed, backend);
+  const weights = (date: string) => again.store.view("workout")[date].sets.map((x) => x.weight);
+  check("a set the older tab changed is taken over", weights("2026-10-01"), [115]);
+  check("one it deleted goes", weights("2026-10-04"), []);
+  check("one changed on both sides is kept and reported", [
+    weights("2026-10-02"),
+    again.store.getStatus().conflicts.map((c) => [c.recordId, (c.other as { weight: number }).weight]),
+  ], [[95], [["workout/2026-10-02", 115]]]);
+  check("water from both counts", again.store.view("food")["2026-10-01"].water, 1000);
+  check("an exercise it deleted is archived, not lost", again.store.view("doc").exercises.map((e) => [e.id, e.archived]), [["cx-sled", true]]);
+  const third = await start(changed, backend);
+  check("and all of it only once", [third.store.view("food")["2026-10-01"].water, third.store.getStatus().conflicts], [1000, []]);
+}
+
+{
+  // Two tabs opened together after the update.
+  const saved: Saved = { "ironlog.food.v1": { foods: [], days: { "2026-10-01": { entries: [], water: 500, bw: null, cans: 0 } }, goal: {}, removedFoods: [] } };
+  const backend = new MemoryBackend();
+  const [one, two] = await Promise.all([start(saved, backend), start(saved, backend)]);
+  check("two tabs starting at once copy the water once", [one, two].map((t) => t.store.view("food")["2026-10-01"].water), [500, 500]);
+}
+
+{
   const { store, damaged } = await start({ "ironlog.days": "{\"2026-10-01\":{", "ironlog.maxes": { squat: 100 } });
   check("unreadable text is named, and does not take the rest with it", [damaged, store.view("doc").maxes.squat], [["ironlog.days"], 100]);
 }
@@ -132,7 +176,11 @@ const LEGACY: Saved = {
   check("with no room to copy, the history still shows", [ok, store.view("workout")["2026-10-01"].sets.length], [false, 1]);
   check("and is not listed as the user's unsaved work", [store.getStatus().unsaved, store.getStatus().copyFailed], [[], true]);
   backend.full = false;
-  check("and is copied once there is room", [await store.flush(), backend.records.has("workout/2026-10-01")], [true, true]);
+  // An edit made in the meantime starts from the copied day, not from nothing.
+  store.update<DayLog>("workout/2026-10-01", (d) => ({ ...d, rating: 3 }));
+  await store.flush();
+  backend.full = false;
+  check("and is copied once there is room", [await store.flush(), (backend.records.get("workout/2026-10-01")?.value as DayLog | undefined)?.sets.length, store.view("workout")["2026-10-01"].rating], [true, 1, 3]);
 }
 
 // --- the original build's data, imported when asked ----------------------------
@@ -210,7 +258,7 @@ const LEGACY: Saved = {
   check("once done it is not offered again", [migrationAvailable(s, read), (await runMigration(s, read)).ran], [false, false]);
 
   // --- backups -----------------------------------------------------------------
-  const file = readBackup(JSON.stringify(buildBackup(s.snapshot(), read)));
+  const file = readBackup(JSON.stringify(buildBackup(s.snapshot(), s.unreadable(), read)));
   if (!file.ok) throw new Error(file.error);
   const fresh = await RecordStore.open(new MemoryBackend());
   await fresh.mergeIn(file.records);

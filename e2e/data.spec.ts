@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { breakWrites, dayKey, expect, openWith, record, set, tab, test, workout } from "./app";
 
 const OLD = dayKey(-1);
@@ -129,4 +130,113 @@ test("an edit made in the last moment before closing is there next time", async 
   await tab(page, "Food");
   await expect(page.locator(".mc-tval").first()).toContainText("250");
   await expect.poll(async () => (await record(page, `food/${dayKey()}`))?.water).toBe(250);
+});
+
+test("edits a tab could not save wait for it, then go to one still open", async ({ page, context }) => {
+  await openWith(page);
+  await tab(page, "Food");
+  await breakWrites(page, true);
+  await page.getByRole("button", { name: "+250" }).click();
+  await expect(page.getByRole("alert")).toContainText("Not saved yet");
+
+  const other = await context.newPage();
+  await other.route(/^https?:\/\/(?!localhost)/, (route) => route.abort());
+  await other.goto("/");
+  await tab(other, "Food");
+  await other.getByRole("button", { name: "+500" }).click();
+  await expect.poll(async () => (await record(other, `food/${dayKey()}`))?.water).toBe(500);
+
+  // Closing skips the "unsaved changes" prompt here, as a crash or a phone would.
+  await page.close();
+  await expect.poll(async () => (await record(other, `food/${dayKey()}`))?.water).toBe(750);
+  await expect(other.locator(".mc-tval").first()).toContainText("750");
+  expect(await other.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("ironlog-unsaved")))).toEqual([]);
+});
+
+test("a database that will not open at first is tried again, and loses nothing", async ({ page }) => {
+  await openWith(page);
+  await tab(page, "Food");
+  await page.getByRole("button", { name: "+500" }).click();
+  await expect.poll(async () => (await record(page, `food/${dayKey()}`))?.water).toBe(500);
+
+  await page.addInitScript(() => {
+    const proto = IDBFactory.prototype as any;
+    proto.realOpen ??= proto.open;
+    proto.open = () => {
+      throw new DOMException("Not now", "UnknownError");
+    };
+  });
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText("would not open your saved log");
+  await tab(page, "Food");
+  await page.getByRole("button", { name: "+250" }).click();
+  await expect(page.locator(".mc-tval").first()).toContainText("250");
+
+  await page.evaluate(() => {
+    const proto = IDBFactory.prototype as any;
+    proto.open = proto.realOpen;
+  });
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator(".mc-tval").first()).toContainText("750");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect.poll(async () => (await record(page, `food/${dayKey()}`))?.water).toBe(750);
+});
+
+test("the crash screen saves the raw data, and clears nothing it cannot clear fully", async ({ page }) => {
+  await openWith(page, { "ironlog.days": { [dayKey()]: workout(set({ id: "a" })) } });
+  // A day that can only be read in part.
+  await page.evaluate(
+    (id) =>
+      new Promise((done) => {
+        const open = indexedDB.open("ironlog");
+        open.onsuccess = () => {
+          const tx = open.result.transaction("records", "readwrite");
+          tx.objectStore("records").put({ id, rev: "r1", value: { sets: [{ weight: 77 }] } });
+          tx.oncomplete = done;
+        };
+      }),
+    `workout/${dayKey(-2)}`,
+  );
+  await page.reload();
+  await expect(page.getByText("Some saved data could not be read")).toBeVisible();
+
+  await page.evaluate(() => {
+    Number.prototype.toFixed = () => {
+      throw new Error("made to break");
+    };
+  });
+  await tab(page, "Progress");
+  await expect(page.getByText("Something broke")).toBeVisible();
+  const [file] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Download my data" }).click(),
+  ]);
+  const saved = JSON.parse(readFileSync(await file.path(), "utf8"));
+  expect(saved.unreadable).toEqual([{ id: `quarantine/workout/${dayKey(-2)}/r1`, value: { sets: [{ weight: 77 }] } }]);
+
+  await page.getByText("The same error keeps coming back").click();
+  await page.evaluate(() => {
+    const proto = IDBObjectStore.prototype as any;
+    proto.realDelete = proto.delete;
+    proto.delete = () => {
+      throw new DOMException("No", "UnknownError");
+    };
+  });
+  const clear = async () => {
+    await page.getByRole("button", { name: "Clear everything" }).click();
+    await page.getByRole("button", { name: "Delete everything for good?" }).click();
+  };
+  await clear();
+  await expect(page.getByRole("alert")).toContainText("Nothing was cleared");
+  expect(await page.evaluate(() => localStorage.getItem("ironlog.days"))).not.toBeNull();
+  expect(await record(page, `workout/${dayKey()}`)).not.toBeNull();
+
+  await page.evaluate(() => {
+    const proto = IDBObjectStore.prototype as any;
+    proto.delete = proto.realDelete;
+  });
+  await clear();
+  await expect(page.getByRole("tab", { name: "Workout", exact: true })).toBeVisible();
+  expect(await record(page, `workout/${dayKey()}`)).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem("ironlog.days"))).toBeNull();
 });

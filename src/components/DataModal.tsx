@@ -14,7 +14,8 @@ interface Props {
 type Loaded = Extract<ReadBackup, { ok: true }>;
 
 export function downloadBackup() {
-  download(buildBackup(appStore().snapshot()));
+  const store = appStore();
+  download(buildBackup(store.snapshot(), store.unreadable()));
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -26,7 +27,7 @@ function describe(file: Loaded): string {
   return (
     `Backup${when}: ${plural(count("workout"), "workout day", "workout days")} and ` +
     `${plural(count("food"), "food day", "food days")}.` +
-    (file.skipped > 0 ? ` ${plural(file.skipped, "record is", "records are")} not fully readable.` : "")
+    (file.skipped > 0 ? ` ${plural(file.skipped, "record is", "records are")} not fully readable; the file keeps the original.` : "")
   );
 }
 

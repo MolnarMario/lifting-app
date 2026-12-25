@@ -72,3 +72,19 @@ test("a year typed wrong does not take the charts back to it", async ({ page }) 
   await tab(page, "Progress");
   await expect(page.getByText(/^4 days/)).toBeVisible();
 });
+
+test("a grouped bodyweight reading is converted to pounds once", async ({ page }) => {
+  const dates = Array.from({ length: 730 }, (_, i) => dayKey(-i));
+  await openWith(page, {
+    "ironlog.food.v1": { foods: [], days: Object.fromEntries(dates.map((d) => [d, { entries: [], water: 0, bw: 80, cans: 0 }])), goal: {}, removedFoods: [] },
+    "ironlog.days": Object.fromEntries(dates.filter((_, i) => i % 7 === 0).map((d) => [d, workout(set({ id: d }))])),
+    "ironlog.progress.range": "all",
+    "ironlog.unit": "lb",
+  });
+  await tab(page, "Progress");
+  const chart = page.locator(".chart-wrap", { has: page.locator(".chart-hit") }).filter({ has: page.locator("text=/^17\\d/") }).last();
+  await chart.scrollIntoViewIfNeeded();
+  await chart.locator(".chart-hit").hover();
+  // 80 kg. Converted twice it would read 389.
+  await expect(chart).toContainText(/Bodyweight, average176\D/);
+});

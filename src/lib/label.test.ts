@@ -70,6 +70,17 @@ check(
   [200, 5, 0, 12, 0],
 );
 
+// --- the daily reference is not the food's -----------------------------------
+
+check("a reference intake under the calories is left out", [
+  macros("Calories 120\nDaily intake reference: 2000 kcal\nProtein 5g")[0],
+  macros("Calories 120\nBased on a daily need of 2000 kcal\nProtein 5g")[0],
+  macros("Valoare energetica 500 kJ / 120 kcal\nDoza zilnica de referinta 8400 kJ / 2000 kcal\nProteine 5 g")[0],
+  macros("Valoare energetica 120\nAportul de referinta al unui adult obisnuit (8400 kJ/2000 kcal)\nProteine 5 g")[0],
+], [120, 120, 120, 120]);
+check("nor does it stand in for calories that were not read", parseLabel("Protein 5g\nReference intake 2000 kcal").found.kcal, false);
+check("a calorie row cut before its unit still carries on", macros("Calorii 1966\nkJ / 469 kcal\nProteine 6 g")[0], 469);
+
 // --- two columns: per 100 g and per portion ----------------------------------
 
 const twoColumn = `

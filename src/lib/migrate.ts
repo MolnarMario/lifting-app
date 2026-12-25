@@ -6,7 +6,7 @@ import type { Food, FoodDay, FoodEntry, FoodGoals, QtyUnit } from "./food.ts";
 import { emptyGoals } from "./food.ts";
 import { roundKg, slugify, toKg } from "./format.ts";
 import { finite, isObject, normalizeExercises, normalizeIds, withStableIds } from "./normalize.ts";
-import type { RecordStore } from "./records.ts";
+import type { CopyPlan, RecordStore } from "./records.ts";
 import { describeChange } from "./describe.ts";
 
 /**
@@ -465,29 +465,53 @@ function hash(text: string): string {
 interface Copied {
   /** What the old keys looked like when they were last copied. */
   signature: string;
-  records: Record<string, string>;
-  damaged: string[];
+  /** Their text at that point, or the last readable one: what a later change is measured against. */
+  source: Record<string, string>;
 }
 
 /**
- * Copies what the previous release saved. Runs on every start but only acts
- * when the old keys changed since last time, which happens if a tab left open
- * across an update kept writing to them. Only the days that tab touched are
- * then looked at again. Returns the keys that could not be read.
+ * What the previous release saved that is not in the store yet. Asked on every
+ * start, but there is only something to do when the old keys changed since last
+ * time, which happens if a tab left open across an update kept writing to them.
+ * That tab's changes are then merged like any other tab's. Also returns the
+ * keys that could not be read.
  */
-export function copyForward(store: RecordStore, read: ReadRaw = readLocal): { damaged: string[]; saved: Promise<boolean> } {
+export function planCopyForward(
+  getMeta: (key: string) => unknown,
+  read: ReadRaw = readLocal,
+): { plan: CopyPlan | null; damaged: string[] } {
   const signature = COPY_KEYS.map((key) => hash(read(key) ?? "")).join("|");
-  const before = store.getMeta(COPIED) as Copied | undefined;
-  if (before?.signature === signature) return { damaged: before.damaged, saved: Promise.resolve(true) };
-  if (before === undefined && COPY_KEYS.every((key) => read(key) === null)) {
-    return { damaged: [], saved: Promise.resolve(true) };
+  const before = getMeta(COPIED) as Copied | undefined;
+  const now = planCopy(read);
+  if (before?.signature === signature) return { plan: null, damaged: now.damaged };
+  if (before === undefined && COPY_KEYS.every((key) => read(key) === null)) return { plan: null, damaged: [] };
+
+  const last = new Map(planCopy((key) => before?.source[key] ?? null).records.map((r) => [r.id, r.value]));
+  const records: CopyPlan["records"] = new Map();
+  for (const { id, value } of now.records) {
+    const from = last.get(id);
+    if (from !== undefined && JSON.stringify(from) === JSON.stringify(value)) continue;
+    // Null is an empty record: that tab started it. Undefined is a first copy.
+    records.set(id, {
+      from: from ?? (before === undefined ? undefined : null),
+      to: id === "doc/exercises" ? archiveDeleted(from, value) : value,
+    });
   }
 
-  const { records, damaged } = planCopy(read);
-  const hashes = Object.fromEntries(records.map((r) => [r.id, hash(JSON.stringify(r.value))]));
-  const changed = records.filter((r) => before?.records[r.id] !== hashes[r.id]);
-  const meta: Copied = { signature, records: hashes, damaged };
-  return { damaged, saved: store.seed(changed, COPIED, meta) };
+  const source = { ...before?.source };
+  for (const key of COPY_KEYS) {
+    const raw = read(key);
+    if (raw !== null && !now.damaged.includes(key)) source[key] = raw;
+  }
+  const metaValue: Copied = { signature, source };
+  return { plan: { records, metaKey: COPIED, metaValue }, damaged: now.damaged };
+}
+
+/** The previous release deleted definitions outright. Here that means archived, so old sets keep their name. */
+function archiveDeleted(from: unknown, to: unknown): Exercise[] {
+  const kept = normalizeExercises(to);
+  const gone = normalizeExercises(from).filter((e) => !kept.some((k) => k.id === e.id));
+  return [...kept, ...gone.map((e) => ({ ...e, archived: true }))];
 }
 
 /**
@@ -641,6 +665,8 @@ export function migrationAvailable(store: RecordStore, read: ReadRaw = readLocal
  * an interruption adds nothing twice.
  */
 export async function runMigration(store: RecordStore, read: ReadRaw = readLocal): Promise<MigrationReport> {
+  // Also reads the database if that had not worked yet, which may show the import was already done.
+  if (!(await store.flush())) return { ...emptyReport(), reason: store.getStatus().error ?? "the browser refused to save it" };
   if (!migrationAvailable(store, read)) return { ...emptyReport(), reason: "nothing left to import" };
 
   try {

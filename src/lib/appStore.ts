@@ -1,7 +1,7 @@
 import { IdbBackend } from "./idb.ts";
-import { RecordStore, UnavailableBackend, isStashedEdit } from "./records.ts";
-import type { Channel, Stash } from "./records.ts";
-import { copyForward } from "./migrate.ts";
+import { RecordStore, isStashedEdit } from "./records.ts";
+import type { Channel, Stash, StashedEdit } from "./records.ts";
+import { planCopyForward } from "./migrate.ts";
 import { uid } from "./format.ts";
 
 /** The one store the app runs on, opened before the first render. */
@@ -21,28 +21,75 @@ export function unreadableKeys(): string[] {
 
 export const STASH_PREFIX = "ironlog-unsaved.v1.";
 
+export function stashedUnder(key: string): StashedEdit[] {
+  try {
+    const edits: unknown = JSON.parse(window.localStorage.getItem(key) ?? "[]");
+    return Array.isArray(edits) ? edits.filter(isStashedEdit) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Resolves to true once this page holds the lock, or to false if another one does. It is let go when the page closes. */
+function hold(name: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    navigator.locks
+      .request(name, { ifAvailable: true }, (lock) => {
+        resolve(lock !== null);
+        return lock === null ? undefined : new Promise(() => undefined);
+      })
+      .catch(() => resolve(true));
+  });
+}
+
 /**
  * Edits the database refused, kept in localStorage until it takes them. The two
  * have separate limits often enough for this to rescue a session.
+ *
+ * Each tab keeps its own under its own key, and holds a lock of the same name
+ * while it is open. Only a key nobody holds is an orphan to take over: the edits
+ * of a tab that is still open are that tab's to save.
  */
 function localStash(): Stash {
-  const own = STASH_PREFIX + uid();
+  const tab = uid();
+  const own = STASH_PREFIX + tab;
   let inherited: string[] = [];
+
   return {
-    load() {
+    tab,
+    async take(late) {
+      let keys: string[] = [];
       try {
-        inherited = Object.keys(window.localStorage).filter((key) => key.startsWith(STASH_PREFIX));
-        return inherited.flatMap((key) => {
-          try {
-            const edits: unknown = JSON.parse(window.localStorage.getItem(key) ?? "[]");
-            return Array.isArray(edits) ? edits.filter(isStashedEdit) : [];
-          } catch {
-            return [];
-          }
-        });
+        keys = Object.keys(window.localStorage).filter((key) => key.startsWith(STASH_PREFIX));
       } catch {
         return [];
       }
+      // Only missing on browsers from before 2022, or without https.
+      if (navigator.locks === undefined) {
+        inherited = keys;
+        return keys.flatMap(stashedUnder);
+      }
+
+      await hold(own);
+      const free = await Promise.all(keys.map(hold));
+      keys.forEach((key, i) => {
+        if (free[i]) inherited.push(key);
+        // Granted when that tab closes. A page being reloaded can still be
+        // letting go of its own when the new one gets here.
+        else {
+          navigator.locks
+            .request(key, () => {
+              const edits = stashedUnder(key);
+              if (edits.length > 0) {
+                inherited.push(key);
+                late(edits);
+              }
+              return new Promise(() => undefined);
+            })
+            .catch(() => undefined);
+        }
+      });
+      return inherited.flatMap(stashedUnder);
     },
     save(edits) {
       try {
@@ -69,28 +116,22 @@ function tabChannel(): Channel | undefined {
   };
 }
 
-async function open(): Promise<RecordStore> {
-  const options = { stash: localStash(), channel: tabChannel() };
-  try {
-    return await RecordStore.open(await IdbBackend.open(), options);
-  } catch (cause) {
-    // No database at all. What the old keys hold is still shown, and edits go
-    // to the stash.
-    const reason = cause instanceof Error && cause.message !== "" ? cause.message : "The browser's database is unavailable.";
-    return RecordStore.open(new UnavailableBackend(reason), options);
-  }
-}
-
 export async function openAppStore(): Promise<void> {
-  const opened = await open();
+  const opened = await RecordStore.open(new IdbBackend(), {
+    stash: localStash(),
+    channel: tabChannel(),
+    copy: (getMeta) => {
+      const { plan, damaged } = planCopyForward(getMeta);
+      unreadable = damaged;
+      return plan;
+    },
+  });
   store = opened;
-  unreadable = copyForward(opened).damaged;
 
   window.addEventListener("pagehide", () => opened.stashPending());
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") opened.stashPending();
-    const { unsaved, copyFailed } = opened.getStatus();
-    if (document.visibilityState === "visible" && (unsaved.length > 0 || copyFailed)) void opened.flush();
+    if (document.visibilityState === "visible" && opened.getStatus().error !== null) void opened.flush();
   });
   window.addEventListener("beforeunload", (event) => {
     if (opened.getStatus().unsaved.length > 0) event.preventDefault();

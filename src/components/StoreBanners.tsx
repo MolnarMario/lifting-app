@@ -26,12 +26,12 @@ function Banner({ tone, children, actions }: { tone: "alert" | "info"; children:
 export function StoreBanners() {
   const status = useStoreStatus();
   const [readabilityNoted, setReadabilityNoted] = useState(false);
-  const { unsaved, copyFailed, error, conflicts, damaged } = status;
+  const { unsaved, copyFailed, unopened, error, conflicts, damaged } = status;
   const unreadable = unreadableKeys();
 
   return (
     <>
-      {(unsaved.length > 0 || copyFailed) && (
+      {(unsaved.length > 0 || copyFailed || unopened) && (
         <Banner
           tone="alert"
           actions={
@@ -45,7 +45,14 @@ export function StoreBanners() {
             </>
           }
         >
-          {unsaved.length > 0 ? (
+          {unopened ? (
+            <>
+              This browser would not open your saved log: {error} What you see may not be everything, but
+              nothing has been deleted. Try again, or reload the page.
+              {unsaved.length > 0 &&
+                ` New entries (${unsaved.slice(0, 4).map(describeRecord).join(", ")}) are added to it once it opens, so keep this tab open until then.`}
+            </>
+          ) : unsaved.length > 0 ? (
             <>
               This browser refused to save: {error}. Not saved yet: {unsaved.slice(0, 4).map(describeRecord).join(", ")}
               {unsaved.length > 4 && ` and ${unsaved.length - 4} more`}. Keep this tab open, or download a
@@ -114,8 +121,13 @@ function brief(kept: unknown, other: unknown): string {
   return a === null || b === null || a === b ? "" : ` (${a}, not ${b})`;
 }
 
-/** Offers the original build's data, and reports how bringing it in went. */
+/** Until the database opens there is no telling whether the import was already done. */
 export function ImportBanner() {
+  return useStoreStatus().unopened ? null : <ImportOffer />;
+}
+
+/** Offers the original build's data, and reports how bringing it in went. */
+function ImportOffer() {
   // Reading it again after every save would be wasted work: only an import
   // changes the answer, and the status changes with that.
   const [offered, setOffered] = useState(() => migrationAvailable(appStore()));

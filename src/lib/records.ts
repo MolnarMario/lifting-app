@@ -2,7 +2,8 @@ import { codecFor, isObject } from "./normalize.ts";
 import type { DocKey, DocTypes } from "./normalize.ts";
 import { fillIn, merge3, same, setAt } from "./merge.ts";
 import type { Path } from "./merge.ts";
-import type { DayLog } from "./types.ts";
+import { separateExercises } from "./library.ts";
+import type { DayLog, Exercise } from "./types.ts";
 import type { FoodDay } from "./food.ts";
 import { uid } from "./format.ts";
 
@@ -22,6 +23,8 @@ export interface StoredRecord {
   /** Changes on every write. Random rather than counted, so a deleted and recreated record never looks unchanged. */
   rev: string;
   value: unknown;
+  /** The latest edit each tab has saved into this record, so none is ever added twice. */
+  seen?: Record<string, number>;
 }
 
 export interface Changes {
@@ -32,8 +35,8 @@ export interface Changes {
 export interface Backend {
   readAll(): Promise<StoredRecord[]>;
   read(ids: string[]): Promise<StoredRecord[]>;
-  /** Reads `ids`, then writes what `plan` returns, all or nothing. Resolves once committed. */
-  commit(ids: string[], plan: (latest: Map<string, StoredRecord>) => Changes): Promise<void>;
+  /** Reads `ids`, or everything for "all", then writes what `plan` returns, all or nothing. Resolves once committed. */
+  commit(ids: string[] | "all", plan: (latest: Map<string, StoredRecord>) => Changes): Promise<void>;
 }
 
 /** For tests. */
@@ -41,9 +44,12 @@ export class MemoryBackend implements Backend {
   records = new Map<string, StoredRecord>();
   /** Set to make the next writes fail the way a full disk does. */
   full = false;
+  /** Set to make it unreachable, reads included. */
+  down = false;
   commits = 0;
 
   async readAll() {
+    if (this.down) throw new Error("The browser's database did not respond.");
     return structuredClone([...this.records.values()]);
   }
 
@@ -51,12 +57,13 @@ export class MemoryBackend implements Backend {
     return structuredClone(ids.map((id) => this.records.get(id)).filter((r) => r !== undefined));
   }
 
-  async commit(ids: string[], plan: (latest: Map<string, StoredRecord>) => Changes) {
+  async commit(ids: string[] | "all", plan: (latest: Map<string, StoredRecord>) => Changes) {
     await Promise.resolve();
+    if (this.down) throw new Error("The browser's database did not respond.");
     // Nothing is awaited from here on: like a real transaction, no other commit
     // gets in between the read and the write.
     const latest = new Map<string, StoredRecord>();
-    for (const id of ids) {
+    for (const id of ids === "all" ? [...this.records.keys()] : ids) {
       const record = this.records.get(id);
       if (record) latest.set(id, structuredClone(record));
     }
@@ -68,34 +75,37 @@ export class MemoryBackend implements Backend {
   }
 }
 
-/** Stands in when the browser offers no database: nothing to read, and no write succeeds. */
-export class UnavailableBackend implements Backend {
-  private reason: string;
-  constructor(reason: string) {
-    this.reason = reason;
-  }
-  async readAll(): Promise<StoredRecord[]> {
-    return [];
-  }
-  async read(): Promise<StoredRecord[]> {
-    return [];
-  }
-  async commit(): Promise<void> {
-    throw new Error(this.reason);
-  }
-}
-
 /** An edit that never reached the database, kept elsewhere until it does. */
 export interface StashedEdit {
   id: string;
   base: unknown;
   value: unknown;
+  /** Which tab made it, and that tab's number for it. */
+  tab: string;
+  edit: number;
+  /** An earlier state of the same edit that was being written at the time, and may have been saved. */
+  sent?: { edit: number; value: unknown };
 }
 
 /** Somewhere other than the database to hold edits it refused. */
 export interface Stash {
-  load(): StashedEdit[];
+  /** Names this tab for as long as it is open. */
+  tab: string;
+  /**
+   * Takes over what tabs that are gone left behind. A tab still open keeps its
+   * own; should it close later, `late` gets what it left.
+   */
+  take(late: (edits: StashedEdit[]) => void): Promise<StashedEdit[]>;
+  /** Replaces everything held for this tab, including what it took over. */
   save(edits: StashedEdit[]): void;
+}
+
+/** Older storage to bring over: for each record, what it held when last copied, if ever, and now. */
+export interface CopyPlan {
+  records: Map<string, { from: unknown; to: unknown }>;
+  metaKey: string;
+  /** Saved with the copied records, so the same data is never copied twice. */
+  metaValue: unknown;
 }
 
 export interface Channel {
@@ -116,6 +126,8 @@ export interface StoreStatus {
   /** Records whose latest change is not saved, once a write has failed. */
   unsaved: string[];
   error: string | null;
+  /** The database could not be read, so what is on screen may not be everything. */
+  unopened: boolean;
   /** History read from the old storage that could not be copied to the new one. */
   copyFailed: boolean;
   conflicts: Conflict[];
@@ -127,10 +139,15 @@ interface Entry {
   /** The value and revision this tab last knew to be saved. */
   base: unknown;
   rev: string | null;
+  seen: Record<string, number>;
   value: unknown;
   dirty: boolean;
-  /** Copied from the old storage rather than typed, so losing it loses nothing. */
-  copied: boolean;
+  /** This tab's number for the latest edit in `value`. */
+  edit: number;
+  /** Edits taken over from tabs that are gone, by tab. */
+  taken: Record<string, number>;
+  /** The state now being written. */
+  sent?: { edit: number; value: unknown };
 }
 
 export type Kind = "workout" | "food" | "doc";
@@ -144,6 +161,8 @@ export interface Views {
 interface Options {
   stash?: Stash;
   channel?: Channel;
+  /** Works out what older storage has that is not here yet, given the notes left by the last copy. */
+  copy?: (getMeta: (key: string) => unknown) => CopyPlan | null;
 }
 
 export interface MergeResult {
@@ -153,17 +172,68 @@ export interface MergeResult {
 const kindOf = (id: string) => id.slice(0, id.indexOf("/")) as Kind;
 const keyOf = (id: string) => id.slice(id.indexOf("/") + 1);
 
+/** Tallies of a food day: 250 ml tapped in each of two tabs is 500 ml, not a disagreement. */
+const TALLIES = new Set(["water", "cans"]);
+const NONE = new Set<string>();
+
+/** Merges two versions of one record. Conflicts are added to `found` when it is given. */
+function combine(id: string, base: unknown, mine: unknown, theirs: unknown, found?: Conflict[]): unknown {
+  return merge3(
+    base,
+    mine,
+    theirs,
+    (path, kept, other) => found?.push({ key: uid(), recordId: id, path, kept, other }),
+    kindOf(id) === "food" ? TALLIES : NONE,
+  );
+}
+
+/** Brings older storage's version of a record into the current one. */
+function applyCopy(id: string, current: unknown, copy: { from: unknown; to: unknown }, found?: Conflict[]): unknown {
+  const { normalize } = codecFor(id)!;
+  const to = normalize(copy.to);
+  return copy.from === undefined
+    ? fillIn(current, to, () => undefined)
+    : combine(id, normalize(copy.from), current, to, found);
+}
+
+const readValue = (id: string, record: StoredRecord | undefined): unknown =>
+  record ? codecFor(id)!.normalize(record.value) : codecFor(id)!.empty();
+
+/** Only edits stashed when a tab closed are ever looked up, so the last few tabs are plenty. */
+function noteSeen(before: Record<string, number> | undefined, added: Record<string, number>): Record<string, number> {
+  const others = Object.entries(before ?? {}).filter(([tab]) => !Object.hasOwn(added, tab));
+  const kept = Object.entries(added).map(([tab, edit]): [string, number] => [tab, Math.max(edit, before?.[tab] ?? 0)]);
+  return Object.fromEntries([...others, ...kept].slice(-12));
+}
+
+/** Records whose original text has to be kept because reading it drops something. */
+export function quarantineOf(record: StoredRecord): StoredRecord | null {
+  const codec = codecFor(record.id);
+  if (codec === null || codec.intact(record.value)) return null;
+  return { id: `quarantine/${record.id}/${record.rev}`, rev: record.rev, value: record.value };
+}
+
 export class RecordStore {
   private backend: Backend;
-  private stash: Stash | undefined;
-  private channel: Channel | undefined;
+  private options: Options;
+  private tab: string;
   private entries = new Map<string, Entry>();
-  private meta = new Map<string, unknown>();
-  /** Written together with the copied records they describe. */
-  private pendingMeta: StoredRecord[] = [];
+  private meta = new Map<string, StoredRecord>();
+  /** Raw text of whatever could not be fully read, by quarantine id. */
+  private originals = new Map<string, unknown>();
+  /** Shown already, but not written yet. */
+  private copy: CopyPlan | null = null;
+  /** False until the database has been read. Nothing is written before that. */
+  private loaded = false;
+  /** Edits left by earlier tabs, held here until they can be checked against the database. */
+  private leftover: StashedEdit[] = [];
+  private asked = false;
+  private edits = 0;
   private views: Views = { workout: {}, food: {}, doc: {} as DocTypes };
   private listeners = new Map<string, Set<() => void>>();
-  private status: StoreStatus = { unsaved: [], error: null, copyFailed: false, conflicts: [], damaged: [] };
+  private status: StoreStatus = {
+    unsaved: [], error: null, unopened: false, copyFailed: false, conflicts: [], damaged: [],
+  };
   private failed = false;
   /** Database work runs one job at a time, so a reload never races a write's follow-up. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -171,20 +241,87 @@ export class RecordStore {
 
   private constructor(backend: Backend, options: Options) {
     this.backend = backend;
-    this.stash = options.stash;
-    this.channel = options.channel;
+    this.options = options;
+    this.tab = options.stash?.tab ?? uid();
   }
 
+  /** Always gives a usable store. If the database will not open, it says so and tries again on the next write. */
   static async open(backend: Backend, options: Options = {}): Promise<RecordStore> {
     const store = new RecordStore(backend, options);
     // Listening before reading: a change landing in between is then reloaded
     // rather than missed.
     options.channel?.listen((ids) => void store.reload(ids));
 
-    for (const record of await backend.readAll()) store.accept(record);
-    store.rebuildViews();
-    store.replayStash();
+    await store.enqueue(async () => {
+      try {
+        await store.load();
+      } catch (cause) {
+        store.showUnopened(cause);
+      }
+    });
+    if (store.outstanding()) store.schedule();
     return store;
+  }
+
+  /** Reads everything, and puts any edits made in the meantime on top. */
+  private async load(): Promise<void> {
+    // Before reading: a tab that is gone can then have nothing still on its way in.
+    if (!this.asked) {
+      this.asked = true;
+      this.leftover.push(...((await this.options.stash?.take((edits) => void this.takeLate(edits))) ?? []));
+    }
+    const records = await this.backend.readAll();
+
+    const mine = [...this.entries].filter(([, e]) => e.dirty);
+    this.entries.clear();
+    this.meta.clear();
+    this.status = { ...this.status, damaged: [] };
+    for (const record of records) this.accept(record);
+    this.planCopy();
+
+    const conflicts: Conflict[] = [];
+    this.replay(this.leftover.splice(0), conflicts);
+    for (const [id, e] of mine) {
+      const now = this.entryOf(id);
+      const value = combine(id, e.base, e.value, now.value, conflicts);
+      this.entries.set(id, { ...now, value, dirty: true, edit: e.edit });
+    }
+    this.loaded = true;
+    this.rebuildViews();
+    this.setStatus({ unopened: false, conflicts: [...this.status.conflicts, ...conflicts] });
+  }
+
+  /** Without the database: what older storage holds, and any edits that were put aside. */
+  private showUnopened(cause: unknown): void {
+    this.planCopy();
+    for (const edit of this.leftover) {
+      const now = this.entryOf(edit.id);
+      const value = combine(edit.id, edit.base, edit.value, now.value);
+      this.entries.set(edit.id, { ...now, base: value, value });
+    }
+    this.rebuildViews();
+    this.fail(cause);
+  }
+
+  /** What older storage has to add is shown at once, whether or not it can be written. */
+  private planCopy(): void {
+    this.copy = this.options.copy?.((key) => this.getMeta(key)) ?? null;
+    for (const [id, change] of this.copy?.records ?? []) {
+      const now = this.entryOf(id);
+      const value = applyCopy(id, now.value, change);
+      this.entries.set(id, { ...now, base: value, value });
+    }
+  }
+
+  private entryOf(id: string): Entry {
+    const existing = this.entries.get(id);
+    if (existing) return existing;
+    const value = codecFor(id)!.empty();
+    return { base: value, rev: null, seen: {}, value, dirty: false, edit: 0, taken: {} };
+  }
+
+  private outstanding(): boolean {
+    return this.copy !== null || [...this.entries.values()].some((e) => e.dirty);
   }
 
   // --- reading ---------------------------------------------------------------
@@ -194,7 +331,7 @@ export class RecordStore {
   }
 
   getMeta(key: string): unknown {
-    return this.meta.get(key);
+    return this.meta.get(key)?.value;
   }
 
   getStatus(): StoreStatus {
@@ -213,8 +350,13 @@ export class RecordStore {
   /** Everything currently on screen, saved or not. */
   snapshot(): { id: string; value: unknown }[] {
     return [...this.entries].map(([id, e]) => ({ id, value: e.value })).concat(
-      [...this.meta].map(([key, value]) => ({ id: `meta/${key}`, value })),
+      [...this.meta.values()].map(({ id, value }) => ({ id, value })),
     );
+  }
+
+  /** Exactly what was saved, for the records that could not be read in full. */
+  unreadable(): { id: string; value: unknown }[] {
+    return [...this.originals].map(([id, value]) => ({ id, value }));
   }
 
   // --- editing ---------------------------------------------------------------
@@ -225,16 +367,18 @@ export class RecordStore {
    * saved one without the other.
    */
   update<T>(id: string, patch: (value: T) => T): void {
-    const codec = codecFor(id);
-    if (codec === null) throw new Error(`Unknown record: ${id}`);
+    if (codecFor(id) === null) throw new Error(`Unknown record: ${id}`);
 
-    const entry = this.entries.get(id) ?? { base: undefined, rev: null, value: codec.empty(), dirty: false, copied: false };
+    const entry = this.entryOf(id);
     const next = patch(entry.value as T);
     if (Object.is(next, entry.value)) return;
 
-    this.entries.set(id, { ...entry, value: next, dirty: true, copied: false });
+    this.entries.set(id, { ...entry, value: next, dirty: true, edit: ++this.edits });
     this.show(id);
-    if (this.failed) this.refreshStatus();
+    if (this.failed) {
+      this.stashDirty();
+      this.refreshStatus();
+    }
     this.schedule();
   }
 
@@ -247,10 +391,7 @@ export class RecordStore {
   private schedule(): void {
     if (this.scheduled) return;
     this.scheduled = true;
-    queueMicrotask(() => {
-      this.scheduled = false;
-      void this.flush();
-    });
+    queueMicrotask(() => void this.flush());
   }
 
   private enqueue<T>(job: () => Promise<T>): Promise<T> {
@@ -262,72 +403,120 @@ export class RecordStore {
   /** Writes everything outstanding. True when nothing is left unsaved. */
   flush(): Promise<boolean> {
     return this.enqueue(async () => {
-      // Typing during a write leaves more to save; go round until it settles.
-      while ([...this.entries.values()].some((e) => e.dirty) || this.pendingMeta.length > 0) {
-        if (!(await this.writeDirty())) return false;
+      this.scheduled = false;
+      if (!this.loaded) {
+        try {
+          await this.load();
+        } catch (cause) {
+          this.fail(cause);
+          return false;
+        }
       }
+      // Typing during a write leaves more to save; go round until it settles.
+      while (this.outstanding()) if (!(await this.writeDirty())) return false;
+      this.recovered();
       return true;
     });
   }
 
+  private fail(cause: unknown): void {
+    this.failed = true;
+    this.stashDirty();
+    this.refreshStatus(cause instanceof Error && cause.message !== "" ? cause.message : String(cause));
+  }
+
+  private recovered(): void {
+    if (this.stashed) this.stashDirty();
+    if (!this.failed) return;
+    this.failed = false;
+    this.refreshStatus();
+  }
+
   private async writeDirty(): Promise<boolean> {
-    const batch = [...this.entries].filter(([, e]) => e.dirty);
-    const meta = this.pendingMeta;
-    const written = new Map<string, StoredRecord>();
+    const copy = this.copy;
+    const metaId = copy === null ? null : `meta/${copy.metaKey}`;
+    const metaRev = copy === null ? null : (this.meta.get(copy.metaKey)?.rev ?? null);
+
+    const mine = new Map<string, Entry>();
+    for (const [id, e] of this.entries) {
+      if (!e.dirty) continue;
+      this.entries.set(id, { ...e, sent: { edit: e.edit, value: e.value } });
+      mine.set(id, e);
+    }
+    const ids = [...new Set([...mine.keys(), ...(copy?.records.keys() ?? [])])];
+    const before = new Map(ids.map((id) => [id, this.entries.get(id)?.value]));
+
+    /** What each record holds once this is committed. */
+    const after = new Map<string, StoredRecord>();
+    let written: string[] = [];
+    let meta: StoredRecord | undefined;
     let conflicts: Conflict[] = [];
 
     try {
-      await this.backend.commit(
-        batch.map(([id]) => id),
-        (latest) => {
-          // A transaction may be planned again; start clean each time.
-          written.clear();
-          conflicts = [];
-          const extra: StoredRecord[] = [];
+      await this.backend.commit(metaId === null ? ids : [...ids, metaId], (latest) => {
+        // A transaction may be planned again; start clean each time.
+        after.clear();
+        conflicts = [];
+        const put: StoredRecord[] = [];
+        meta = metaId === null ? undefined : latest.get(metaId);
+        // Another tab may have copied the same data since. Its copy counts, not a second one.
+        const copying = copy !== null && (meta?.rev ?? null) === metaRev;
 
-          for (const [id, entry] of batch) {
-            const codec = codecFor(id)!;
-            const record = latest.get(id);
-            let value = entry.value;
-            if ((record?.rev ?? null) !== entry.rev) {
-              const theirs = record ? codec.normalize(record.value) : codec.empty();
-              value = merge3(entry.base ?? codec.empty(), entry.value, theirs, (path, kept, other) => {
-                conflicts.push({ key: uid(), recordId: id, path, kept, other });
-              });
-            }
-            if (record && !codec.intact(record.value)) {
-              extra.push({ id: `quarantine/${id}/${record.rev}`, rev: record.rev, value: record.value });
-            }
-            written.set(id, { id, rev: uid(), value });
+        for (const id of ids) {
+          const record = latest.get(id);
+          const saved = readValue(id, record);
+          const change = copying ? copy.records.get(id) : undefined;
+          let value = change ? applyCopy(id, saved, change, conflicts) : saved;
+          const own = mine.get(id);
+          if (own) value = combine(id, own.base, own.value, value, conflicts);
+          else if (record ? same(value, saved) : change === undefined) {
+            if (record) after.set(id, { ...record, value: saved });
+            continue;
           }
-          return { put: [...written.values(), ...extra, ...meta] };
-        },
-      );
+
+          const original = record && quarantineOf(record);
+          if (original) put.push(original);
+          const seen = own ? noteSeen(record?.seen, { ...own.taken, [this.tab]: own.edit }) : (record?.seen ?? {});
+          const next = { id, rev: uid(), value, seen };
+          after.set(id, next);
+          put.push(next);
+        }
+        if (copying) put.push((meta = { id: metaId!, rev: uid(), value: copy.metaValue }));
+        written = put.map((r) => r.id);
+        return { put };
+      });
     } catch (cause) {
-      this.failed = true;
-      this.stashDirty();
-      this.refreshStatus(cause instanceof Error && cause.message !== "" ? cause.message : String(cause));
+      for (const id of mine.keys()) this.entries.set(id, { ...this.entries.get(id)!, sent: undefined });
+      this.fail(cause);
       return false;
     }
 
-    for (const [id, before] of batch) {
-      const record = written.get(id)!;
-      const now = this.entries.get(id)!;
-      const untouched = now.value === before.value;
-      const value = untouched ? record.value : merge3(before.value, now.value, record.value, () => undefined);
-      this.entries.set(id, { base: record.value, rev: record.rev, value, dirty: !untouched, copied: false });
-      if (value !== now.value) this.show(id);
+    if (meta) this.meta.set(meta.id.slice(5), meta);
+    this.copy = null;
+    for (const id of ids) {
+      const record = after.get(id);
+      const now = this.entries.get(id);
+      const base = record?.value ?? codecFor(id)!.empty();
+      const untouched = now === undefined || now.value === before.get(id);
+      if (untouched && !record) this.entries.delete(id);
+      else {
+        this.entries.set(id, {
+          base,
+          rev: record?.rev ?? null,
+          seen: record?.seen ?? {},
+          value: untouched ? base : combine(id, before.get(id), now.value, base),
+          dirty: !untouched,
+          edit: now?.edit ?? 0,
+          taken: {},
+        });
+      }
+      if (copy === null && this.entries.get(id)?.value !== now?.value) this.show(id);
     }
-    this.pendingMeta = this.pendingMeta.filter((m) => !meta.includes(m));
+    if (copy !== null) this.rebuildViews();
 
-    const recovered = this.failed;
-    this.failed = false;
-    if (recovered || this.stashed) this.stashDirty();
-    if (recovered || conflicts.length > 0) {
-      this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
-      this.refreshStatus();
-    }
-    this.channel?.post(batch.map(([id]) => id));
+    this.recovered();
+    if (conflicts.length > 0) this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
+    this.options.channel?.post(written);
     return true;
   }
 
@@ -335,108 +524,83 @@ export class RecordStore {
 
   /** Another tab saved these records; pick up its version. */
   reload(ids: string[]): Promise<void> {
-    return this.enqueue(async () => {
-      let records: StoredRecord[];
-      try {
-        records = await this.backend.read(ids);
-      } catch {
-        // Still consistent: the next write merges with whatever is there.
-        return;
-      }
-      const found = new Map(records.map((r) => [r.id, r]));
-      const conflicts: Conflict[] = [];
+    return this.enqueue(() => this.refresh(ids));
+  }
 
-      for (const id of ids) {
-        const codec = codecFor(id);
-        if (codec === null) {
-          const record = found.get(id);
-          if (record) this.accept(record);
-          // A fresh status object, so whoever reads a note from it looks again.
-          this.setStatus({});
-          continue;
-        }
-        const record = found.get(id);
-        const entry = this.entries.get(id);
-        if ((record?.rev ?? null) === (entry?.rev ?? null)) continue;
+  private async refresh(ids: string[]): Promise<void> {
+    if (!this.loaded) return;
+    let records: StoredRecord[];
+    try {
+      records = await this.backend.read(ids);
+    } catch {
+      // Still consistent: the next write merges with whatever is there.
+      return;
+    }
+    const found = new Map(records.map((r) => [r.id, r]));
+    const conflicts: Conflict[] = [];
 
-        const theirs = record ? codec.normalize(record.value) : codec.empty();
-        const value = entry?.dirty
-          ? merge3(entry.base ?? codec.empty(), entry.value, theirs, (path, kept, other) => {
-              conflicts.push({ key: uid(), recordId: id, path, kept, other });
-            })
-          : theirs;
-        if (!record && !entry?.dirty) this.entries.delete(id);
-        else {
-          this.entries.set(id, {
-            base: theirs,
-            rev: record?.rev ?? null,
-            value,
-            dirty: entry?.dirty ?? false,
-            copied: entry?.copied ?? false,
-          });
-        }
-        this.show(id);
+    for (const record of records) {
+      if (codecFor(record.id) !== null) continue;
+      // The other tab has done the copying this one was still to do.
+      if (this.copy !== null && record.id === `meta/${this.copy.metaKey}`) this.copy = null;
+      this.accept(record);
+      // A fresh status object, so whoever reads a note from it looks again.
+      this.setStatus({});
+    }
+    for (const id of ids) {
+      if (codecFor(id) === null) continue;
+      const record = found.get(id);
+      const entry = this.entryOf(id);
+      if ((record?.rev ?? null) === entry.rev) continue;
+      if (record) this.keepOriginal(record);
+
+      const saved = readValue(id, record);
+      const change = this.copy?.records.get(id);
+      const theirs = change ? applyCopy(id, saved, change) : saved;
+      if (!record && !entry.dirty && !change) this.entries.delete(id);
+      else {
+        this.entries.set(id, {
+          ...entry,
+          base: theirs,
+          rev: record?.rev ?? null,
+          seen: record?.seen ?? {},
+          value: entry.dirty ? combine(id, entry.base, entry.value, theirs, conflicts) : theirs,
+        });
       }
-      if (conflicts.length > 0) this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
-    });
+      this.show(id);
+    }
+    if (conflicts.length > 0) this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
   }
 
   // --- bringing data in ------------------------------------------------------
-
-  /**
-   * Copies records over from the old storage. They show at once; if the copy
-   * cannot be written they stay readable and the next write tries again.
-   * `meta` records what was copied, in the same transaction.
-   */
-  seed(records: { id: string; value: unknown }[], metaKey: string, metaValue: unknown): Promise<boolean> {
-    for (const { id, value } of records) {
-      const codec = codecFor(id);
-      if (codec === null) continue;
-      const entry = this.entries.get(id);
-      const incoming = codec.normalize(value);
-      const next = entry ? fillIn(entry.value, incoming, () => undefined) : incoming;
-      if (entry && same(entry.value, next)) continue;
-      this.entries.set(id, {
-        base: entry?.base,
-        rev: entry?.rev ?? null,
-        value: next,
-        dirty: true,
-        copied: entry?.dirty ? entry.copied : true,
-      });
-    }
-    this.meta.set(metaKey, metaValue);
-    this.pendingMeta.push({ id: `meta/${metaKey}`, rev: uid(), value: metaValue });
-    this.rebuildViews();
-    return this.flush();
-  }
 
   /**
    * Adds older data to what is here, keeping what is here wherever the two
    * disagree. All or nothing, and read back before it is reported as done.
    */
   async mergeIn(records: { id: string; value: unknown }[]): Promise<MergeResult> {
-    const incoming = new Map<string, unknown>();
+    const given = new Map<string, unknown>();
     for (const { id, value } of records) {
       const codec = codecFor(id);
-      if (codec !== null) incoming.set(id, codec.normalize(value));
+      if (codec !== null) given.set(id, codec.normalize(value));
     }
-    const ids = [...incoming.keys()];
+    const ids = [...given.keys()];
     if (!(await this.flush())) throw new Error(this.status.error ?? "Earlier changes are not saved yet.");
 
     let conflicts: MergeResult["conflicts"] = [];
+    let incoming = given;
     await this.enqueue(() =>
-      this.backend.commit(ids, (latest) => {
+      this.backend.commit([...new Set([...ids, "doc/exercises"])], (latest) => {
         conflicts = [];
         const put: StoredRecord[] = [];
+        incoming = separateExercises(given, readValue("doc/exercises", latest.get("doc/exercises")) as Exercise[]);
         for (const [id, value] of incoming) {
-          const codec = codecFor(id)!;
           const record = latest.get(id);
-          const current = record ? codec.normalize(record.value) : codec.empty();
+          const current = readValue(id, record);
           const next = fillIn(current, value, (path, kept, other) => conflicts.push({ recordId: id, path, kept, other }));
-          if (record && !codec.intact(record.value)) {
-            put.push({ id: `quarantine/${id}/${record.rev}`, rev: record.rev, value: record.value });
-          }
-          if (!record || !same(current, next)) put.push({ id, rev: uid(), value: next });
+          const original = record && quarantineOf(record);
+          if (original) put.push(original);
+          if (!record || !same(current, next)) put.push({ id, rev: uid(), value: next, seen: record?.seen });
         }
         return { put };
       }),
@@ -444,7 +608,7 @@ export class RecordStore {
 
     await this.verify(incoming);
     await this.reload(ids);
-    this.channel?.post(ids);
+    this.options.channel?.post(ids);
     return { conflicts };
   }
 
@@ -452,8 +616,7 @@ export class RecordStore {
   private async verify(incoming: Map<string, unknown>): Promise<void> {
     const saved = new Map((await this.backend.read([...incoming.keys()])).map((r) => [r.id, r]));
     for (const [id, value] of incoming) {
-      const codec = codecFor(id)!;
-      const current = codec.normalize(saved.get(id)?.value);
+      const current = readValue(id, saved.get(id));
       if (!saved.has(id) || !same(fillIn(current, value, () => undefined), current)) {
         throw new Error("The saved copy does not match what was imported.");
       }
@@ -462,71 +625,114 @@ export class RecordStore {
 
   /** Records a fact about the store itself, such as a finished import. */
   async writeMeta(key: string, value: unknown): Promise<void> {
-    const id = `meta/${key}`;
-    await this.enqueue(() => this.backend.commit([], () => ({ put: [{ id, rev: uid(), value }] })));
-    this.meta.set(key, value);
-    this.channel?.post([id]);
+    const record = { id: `meta/${key}`, rev: uid(), value };
+    await this.enqueue(() => this.backend.commit([], () => ({ put: [record] })));
+    this.meta.set(key, record);
+    this.options.channel?.post([record.id]);
   }
 
   /** Swaps everything for the given records, in one transaction. */
   async replaceAll(records: { id: string; value: unknown }[]): Promise<void> {
-    const put = records.flatMap(({ id, value }) => {
+    const given = new Map<string, unknown>();
+    for (const { id, value } of records) {
       const codec = codecFor(id);
-      return codec === null ? [] : [{ id, rev: uid(), value: codec.normalize(value) }];
-    });
-    const ids = [...new Set([...this.entries.keys(), ...put.map((r) => r.id)])];
+      if (codec !== null) given.set(id, codec.normalize(value));
+    }
+
     await this.enqueue(async () => {
-      await this.backend.commit([], () => ({ put, remove: ids }));
+      let put: StoredRecord[] = [];
+      let changed: string[] = [];
+      // Everything is looked up in the transaction itself: this tab may not have
+      // heard yet of a day another one just saved.
+      await this.backend.commit("all", (latest) => {
+        const old = [...latest.values()].filter((r) => codecFor(r.id) !== null);
+        const remove = old.map((r) => r.id).filter((id) => !given.has(id));
+        put = [...given].map(([id, value]) => ({ id, rev: uid(), value, seen: latest.get(id)?.seen }));
+        changed = [...given.keys(), ...remove];
+        const extra = old.map(quarantineOf).filter((r) => r !== null);
+        // Older storage counts as replaced too, or the next start would copy it in.
+        if (this.copy) extra.push({ id: `meta/${this.copy.metaKey}`, rev: uid(), value: this.copy.metaValue });
+        return { put: [...put, ...extra], remove };
+      });
+
       // Whatever was waiting to be saved belonged to the data just replaced.
-      for (const [id, entry] of this.entries) this.entries.set(id, { ...entry, dirty: false });
+      this.entries.clear();
+      this.copy = null;
+      this.leftover = [];
       this.failed = false;
       this.stashDirty();
+      this.setStatus({ conflicts: [], damaged: [] });
+      for (const record of put) this.accept(record);
+      this.rebuildViews();
       this.refreshStatus();
+      this.options.channel?.post(changed);
     });
-    await this.reload(ids);
-    this.channel?.post(ids);
+    // Its notes, such as what was already imported, are still to be read.
+    if (!this.loaded) await this.flush();
   }
 
   // --- internals -------------------------------------------------------------
 
   private accept(record: StoredRecord): void {
+    this.keepOriginal(record);
     if (record.id.startsWith("meta/")) {
-      this.meta.set(record.id.slice(5), record.value);
+      this.meta.set(record.id.slice(5), record);
       return;
     }
-    const codec = codecFor(record.id);
-    if (codec === null) return;
-    if (!codec.intact(record.value)) this.status = { ...this.status, damaged: [...this.status.damaged, record.id] };
-    const value = codec.normalize(record.value);
-    this.entries.set(record.id, { base: value, rev: record.rev, value, dirty: false, copied: false });
+    if (codecFor(record.id) === null) return;
+    const value = readValue(record.id, record);
+    this.entries.set(record.id, {
+      base: value, rev: record.rev, seen: record.seen ?? {}, value, dirty: false, edit: 0, taken: {},
+    });
+  }
+
+  private keepOriginal(record: StoredRecord): void {
+    if (record.id.startsWith("quarantine/")) this.originals.set(record.id, record.value);
+    const original = quarantineOf(record);
+    if (original === null) return;
+    this.originals.set(original.id, original.value);
+    if (!this.status.damaged.includes(record.id)) this.setStatus({ damaged: [...this.status.damaged, record.id] });
   }
 
   /** True while the stash holds something, so a clean save knows to empty it. */
   private stashed = false;
 
-  private replayStash(): void {
-    const edits = this.stash?.load() ?? [];
-    if (edits.length === 0) return;
-    this.stashed = true;
-    const conflicts: Conflict[] = [];
+  /** Puts edits other tabs left behind on top of what is saved, unless they were saved after all. */
+  private replay(edits: StashedEdit[], conflicts: Conflict[]): void {
+    if (edits.length > 0) this.stashed = true;
     for (const edit of edits) {
-      const codec = codecFor(edit.id);
-      if (codec === null) continue;
-      const entry = this.entries.get(edit.id) ?? {
-        base: undefined, rev: null, value: codec.empty(), dirty: false, copied: false,
-      };
-      const base = edit.base === undefined || edit.base === null ? codec.empty() : codec.normalize(edit.base);
-      const mine = codec.normalize(edit.value);
-      // It was saved after all, in the moment the page closed. Water adds up
-      // when merged, so applying it again would count it twice.
-      if (same(mine, entry.value)) continue;
-      const value = merge3(base, mine, entry.value, (path, kept, other) => {
-        conflicts.push({ key: uid(), recordId: edit.id, path, kept, other });
+      const { normalize } = codecFor(edit.id)!;
+      const entry = this.entryOf(edit.id);
+      const saved = Math.max(entry.seen[edit.tab] ?? 0, entry.taken[edit.tab] ?? 0);
+      if (saved >= edit.edit) continue;
+      // The write in flight when the tab closed may have landed. What is left
+      // is then only the part typed after it.
+      const base = edit.sent && saved >= edit.sent.edit ? edit.sent.value : edit.base;
+      const value = combine(edit.id, normalize(base), normalize(edit.value), entry.value, conflicts);
+      this.entries.set(edit.id, {
+        ...entry,
+        value,
+        dirty: true,
+        edit: ++this.edits,
+        taken: { ...entry.taken, [edit.tab]: edit.edit },
       });
-      this.entries.set(edit.id, { ...entry, value, dirty: true });
     }
-    this.status = { ...this.status, conflicts };
-    this.rebuildViews();
+  }
+
+  /** A tab that was open when this one started has closed, leaving edits behind. */
+  private async takeLate(edits: StashedEdit[]): Promise<void> {
+    await this.enqueue(async () => {
+      if (!this.loaded) {
+        this.leftover.push(...edits);
+        this.stashed = true;
+        return;
+      }
+      await this.refresh([...new Set(edits.map((e) => e.id))]);
+      const conflicts: Conflict[] = [];
+      this.replay(edits, conflicts);
+      for (const { id } of edits) if (this.entries.has(id)) this.show(id);
+      if (conflicts.length > 0) this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
+    });
     this.schedule();
   }
 
@@ -538,11 +744,19 @@ export class RecordStore {
     if ([...this.entries.values()].some((e) => e.dirty)) this.stashDirty();
   }
 
+  /** Drops unsaved edits to records that are being cleared, so they cannot bring them back. */
+  forget(owns: (id: string) => boolean): void {
+    for (const [id, e] of this.entries) if (owns(id)) this.entries.set(id, { ...e, dirty: false });
+    this.leftover = this.leftover.filter((e) => !owns(e.id));
+    this.stashDirty();
+  }
+
   private stashDirty(): void {
-    const edits = [...this.entries]
-      .filter(([, e]) => e.dirty && !e.copied)
-      .map(([id, e]) => ({ id, base: e.base, value: e.value }));
-    this.stash?.save(edits);
+    const mine = [...this.entries]
+      .filter(([, e]) => e.dirty)
+      .map(([id, { base, value, edit, sent }]) => ({ id, base, value, tab: this.tab, edit, sent }));
+    const edits = [...this.leftover, ...mine];
+    this.options.stash?.save(edits);
     this.stashed = edits.length > 0;
   }
 
@@ -569,10 +783,11 @@ export class RecordStore {
   }
 
   private refreshStatus(error?: string): void {
-    const dirty = this.failed ? [...this.entries].filter(([, e]) => e.dirty) : [];
+    const dirty = [...this.entries].filter(([, e]) => e.dirty).map(([id]) => id);
     this.setStatus({
-      unsaved: dirty.filter(([, e]) => !e.copied).map(([id]) => id),
-      copyFailed: dirty.some(([, e]) => e.copied),
+      unsaved: this.failed ? [...new Set([...this.leftover.map((e) => e.id), ...dirty])] : [],
+      copyFailed: this.failed && this.copy !== null,
+      unopened: !this.loaded,
       error: this.failed ? (error ?? this.status.error) : null,
     });
   }
@@ -588,5 +803,6 @@ export class RecordStore {
 }
 
 export function isStashedEdit(raw: unknown): raw is StashedEdit {
-  return isObject(raw) && typeof raw.id === "string" && codecFor(raw.id) !== null;
+  return isObject(raw) && typeof raw.id === "string" && codecFor(raw.id) !== null &&
+    typeof raw.tab === "string" && typeof raw.edit === "number";
 }

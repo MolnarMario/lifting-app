@@ -1,17 +1,17 @@
 import { fillIn, merge3, setAt } from "./merge.ts";
 import { MemoryBackend, RecordStore } from "./records.ts";
 import type { Channel, Stash, StashedEdit } from "./records.ts";
-import type { DayLog, SetEntry } from "./types.ts";
-import type { Food, FoodDay } from "./food.ts";
+import type { DayLog, Exercise, SetEntry } from "./types.ts";
+import type { Food, FoodDay, FoodGoals } from "./food.ts";
 import { check } from "./testing.ts";
 
 const set = (id: string, over: Partial<SetEntry> = {}): SetEntry => ({
   id, groupId: "g", exerciseId: "def-squat", weight: 100, reps: 5, intensityType: "none", intensityValue: null, ...over,
 });
 
-const conflictsOf = (base: unknown, mine: unknown, theirs: unknown) => {
+const conflictsOf = (base: unknown, mine: unknown, theirs: unknown, tallies: string[] = []) => {
   const paths: string[] = [];
-  const value = merge3(base, mine, theirs, (path) => paths.push(path.join(".")));
+  const value = merge3(base, mine, theirs, (path) => paths.push(path.join(".")), new Set(tallies));
   return [value, paths];
 };
 
@@ -20,7 +20,9 @@ const conflictsOf = (base: unknown, mine: unknown, theirs: unknown) => {
 check("only mine changed", conflictsOf({ a: 1, b: 1 }, { a: 2, b: 1 }, { a: 1, b: 1 }), [{ a: 2, b: 1 }, []]);
 check("different fields both survive", conflictsOf({ a: 1, b: 1 }, { a: 2, b: 1 }, { a: 1, b: 3 }), [{ a: 2, b: 3 }, []]);
 check("the same field twice is a conflict, mine kept", conflictsOf({ a: "x" }, { a: "y" }, { a: "z" }), [{ a: "y" }, ["a"]]);
-check("water taps add up", conflictsOf({ water: 500 }, { water: 750 }, { water: 1000 }), [{ water: 1250 }, []]);
+check("water taps add up", conflictsOf({ water: 500 }, { water: 750 }, { water: 1000 }, ["water"]), [{ water: 1250 }, []]);
+check("even identical ones", conflictsOf({ water: 0 }, { water: 250 }, { water: 250 }, ["water"]), [{ water: 500 }, []]);
+check("a target set twice does not", conflictsOf({ water: 2000 }, { water: 2500 }, { water: 2500 }), [{ water: 2500 }, []]);
 
 const ids = (value: unknown) => (value as { id: string }[]).map((e) => e.id);
 const [a, b, c] = [{ id: "a", n: 1 }, { id: "b", n: 1 }, { id: "c", n: 1 }];
@@ -135,11 +137,189 @@ const DAY = "2026-10-01";
   ], [other, other, 0]);
 }
 
+const drink = (s: RecordStore, ml = 250) => s.update<FoodDay>(`food/${DAY}`, (d) => ({ ...d, water: d.water + ml }));
+const water = (s: RecordStore) => s.view("food")[DAY]?.water ?? 0;
+
 {
   const backend = new MemoryBackend();
-  let stashed: StashedEdit[] = [];
-  const stash: Stash = { load: () => stashed, save: (edits) => void (stashed = structuredClone(edits)) };
-  const store = await RecordStore.open(backend, { stash });
+  const join = hub();
+  const one = await RecordStore.open(backend, { channel: join() });
+  const two = await RecordStore.open(backend, { channel: join() });
+  drink(one);
+  drink(two);
+  await Promise.all([one.flush(), two.flush()]);
+  await settle();
+  check("the same tap in two tabs counts twice", [water(one), water(two)], [500, 500]);
+
+  const goal = (s: RecordStore) => s.update<FoodGoals>("doc/goals", (g) => ({ ...g, water: 2500 }));
+  goal(one);
+  goal(two);
+  await Promise.all([one.flush(), two.flush()]);
+  await settle();
+  check("the same target does not", one.view("doc").goals.water, 2500);
+}
+
+/** What localStorage and its locks do between tabs: an edit is up for taking only once its tab has closed. */
+function shelf() {
+  const kept = new Map<string, StashedEdit[]>();
+  const open = new Set<string>();
+  const waiting: { tab: string; take: () => void }[] = [];
+  let count = 0;
+  return {
+    kept,
+    close(tab: string) {
+      open.delete(tab);
+      for (const w of waiting.splice(0)) if (w.tab === tab) w.take();
+    },
+    join(): Stash {
+      const tab = `t${++count}`;
+      const taken: string[] = [];
+      open.add(tab);
+      return {
+        tab,
+        async take(late) {
+          for (const other of kept.keys()) {
+            const take = () => {
+              taken.push(other);
+              return structuredClone(kept.get(other) ?? []);
+            };
+            if (open.has(other)) waiting.push({ tab: other, take: () => late(take()) });
+            else take();
+          }
+          return taken.flatMap((other) => structuredClone(kept.get(other)!));
+        },
+        save(edits) {
+          for (const other of taken.splice(0)) kept.delete(other);
+          if (edits.length > 0) kept.set(tab, structuredClone(edits));
+          else kept.delete(tab);
+        },
+      };
+    },
+  };
+}
+
+{
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const one = await RecordStore.open(backend, { stash: between.join() });
+  backend.full = true;
+  drink(one);
+  // Past every retry, so nothing of it is saved.
+  await settle();
+  check("the edit is only put aside", [backend.records.size, between.kept.get("t1")?.length], [0, 1]);
+  backend.full = false;
+
+  const two = await RecordStore.open(backend, { stash: between.join() });
+  drink(two);
+  await two.flush();
+  check("an edit an open tab still has to save is left to it", water(two), 250);
+  await one.flush();
+  check("so it is added once", [water(one), water(await RecordStore.open(backend))], [500, 500]);
+}
+
+{
+  // Closed while its write was on the way: the write lands, the copy put aside stays.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const one = await RecordStore.open(backend, { stash: between.join() });
+  drink(one);
+  const writing = one.flush();
+  await Promise.resolve();
+  await Promise.resolve();
+  drink(one, 100);
+  one.stashPending();
+  const left = structuredClone(between.kept.get("t1")!);
+  await writing;
+  const partly = structuredClone(backend.records);
+
+  // Everything landed.
+  between.kept.set("t1", left);
+  between.close("t1");
+  check("an edit that was saved after all is not repeated", water(await RecordStore.open(backend, { stash: between.join() })), 350);
+
+  // Only the first of the two did.
+  const half = new MemoryBackend();
+  half.records = partly;
+  const record = half.records.get(`food/${DAY}`)!;
+  record.seen = { t1: left[0].sent?.edit ?? 0 };
+  record.value = left[0].sent?.value;
+  between.kept.clear();
+  between.kept.set("t1", left);
+  const next = await RecordStore.open(half, { stash: between.join() });
+  check("and one that was half saved gets the other half", [left[0].sent !== undefined, water(next)], [true, 350]);
+}
+
+{
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const one = await RecordStore.open(backend, { stash: between.join() });
+  backend.full = true;
+  drink(one);
+  // Past every retry, so nothing of it is saved.
+  await settle();
+  check("the edit is only put aside", [backend.records.size, between.kept.get("t1")?.length], [0, 1]);
+  backend.full = false;
+  const two = await RecordStore.open(backend, { stash: between.join() });
+  between.close("t1");
+  await settle();
+  check("what a tab leaves when it closes is picked up by one still open", [water(two), between.kept.size], [250, 0]);
+}
+
+{
+  const backend = new MemoryBackend();
+  const first = await RecordStore.open(backend);
+  addSet(first, DAY, set("a"));
+  drink(first, 500);
+  await first.flush();
+
+  backend.down = true;
+  const between = shelf();
+  const store = await RecordStore.open(backend, { stash: between.join() });
+  await settle();
+  check("a database that will not open is reported", [store.getStatus().unopened, store.getStatus().error], [true, "The browser's database did not respond."]);
+  addSet(store, DAY, set("b"));
+  drink(store);
+  await store.flush();
+  check("edits made meanwhile are put aside", between.kept.get("t1")?.map((e) => e.id).sort(), [`food/${DAY}`, `workout/${DAY}`]);
+
+  between.close("t1");
+  const later = await RecordStore.open(backend, { stash: between.join() });
+  drink(later);
+  await later.flush();
+  check("and the next session shows them though it cannot open either", water(later), 500);
+  backend.down = false;
+  check("trying again reads the log", await later.flush(), true);
+  check("and adds every edit to it once", [workout(later, DAY).sets.map((s) => s.id), water(later)], [["a", "b"], 1000]);
+  check("with nothing left to report", [later.getStatus().unopened, later.getStatus().error, later.getStatus().unsaved, between.kept.size], [false, null, [], 0]);
+}
+
+{
+  // One id, two exercises: made on two devices from names that shorten alike.
+  const named = (id: string, name: string) => ({ id, name, group: "Other", isCustom: true });
+  const backend = new MemoryBackend();
+  const store = await RecordStore.open(backend);
+  store.update<Exercise[]>("doc/exercises", () => [named("cx-rdl", "RDL"), named("cx-sled", "Sled")]);
+  addSet(store, DAY, set("a", { exerciseId: "cx-rdl" }));
+  await store.flush();
+  const backup = [
+    { id: "doc/exercises", value: [named("cx-rdl", "R.D.L."), named("cx-sled", "sled")] },
+    { id: "workout/2026-09-01", value: { sets: [set("x", { exerciseId: "cx-rdl" }), set("y", { exerciseId: "cx-sled" })] } },
+  ];
+  await store.mergeIn(backup);
+  await store.mergeIn(backup);
+  const exercises = store.view("doc").exercises;
+  const nameOf = (entry: SetEntry) => exercises.find((e) => e.id === entry.exerciseId)?.name;
+  check("sets from a backup stay with their own exercise", [
+    exercises.map((e) => e.name).sort(),
+    workout(store, DAY).sets.map(nameOf),
+    workout(store, "2026-09-01").sets.map(nameOf),
+  ], [["R.D.L.", "RDL", "Sled"], ["RDL"], ["R.D.L.", "Sled"]]);
+}
+
+{
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const store = await RecordStore.open(backend, { stash: between.join() });
   addSet(store, DAY, set("a"));
   await store.flush();
 
@@ -147,14 +327,15 @@ const DAY = "2026-10-01";
   addSet(store, DAY, set("b"));
   check("a refused write says so", await store.flush(), false);
   check("the edit stays on screen, listed as unsaved", [workout(store, DAY).sets.length, store.getStatus().unsaved], [2, [`workout/${DAY}`]]);
-  check("and is put aside", stashed.map((e) => e.id), [`workout/${DAY}`]);
+  check("and is put aside", between.kept.get("t1")?.map((e) => e.id), [`workout/${DAY}`]);
 
-  const next = await RecordStore.open(backend, { stash });
+  between.close("t1");
+  const next = await RecordStore.open(backend, { stash: between.join() });
   check("the next session still has it", workout(next, DAY).sets.map((s) => s.id), ["a", "b"]);
 
   backend.full = false;
   check("a retry saves it", await next.flush(), true);
-  check("and clears the list and the stash", [next.getStatus().unsaved, stashed], [[], []]);
+  check("and clears the list and the stash", [next.getStatus().unsaved, between.kept.size], [[], 0]);
   check("for good", workout(await RecordStore.open(backend), DAY).sets.map((s) => s.id), ["a", "b"]);
 }
 
@@ -167,6 +348,9 @@ const DAY = "2026-10-01";
   addSet(store, DAY, set("b"));
   await store.flush();
   check("and its original is kept before the first write over it", backend.records.get(`quarantine/workout/${DAY}/r1`)?.value, broken);
+  check("which a backup carries, now and after a restart", [
+    store.unreadable(), (await RecordStore.open(backend)).unreadable(),
+  ], [[{ id: `quarantine/workout/${DAY}/r1`, value: broken }], [{ id: `quarantine/workout/${DAY}/r1`, value: broken }]]);
 }
 
 {
@@ -174,8 +358,13 @@ const DAY = "2026-10-01";
   const store = await RecordStore.open(backend);
   addSet(store, DAY, set("a"));
   await store.flush();
+  // Saved by another tab, which this one has not heard from.
+  const other = await RecordStore.open(backend);
+  addSet(other, "2026-10-04", set("b"));
+  await other.flush();
   await store.replaceAll([{ id: "workout/2026-10-05", value: { sets: [set("z")] } }]);
   check("replacing swaps everything", Object.keys(store.view("workout")), ["2026-10-05"]);
+  check("days this tab had not heard of included", Object.keys((await RecordStore.open(backend)).view("workout")), ["2026-10-05"]);
   backend.full = true;
   const failed = await store.replaceAll([]).then(() => false, () => true);
   check("a failed replace changes nothing", [failed, Object.keys(store.view("workout"))], [true, ["2026-10-05"]]);

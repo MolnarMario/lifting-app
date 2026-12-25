@@ -33,7 +33,7 @@ export class ErrorBoundary extends Component<Props, State> {
   clear = (work: Promise<void>) => {
     work.then(
       () => window.location.reload(),
-      (cause: unknown) => this.setState({ problem: `Nothing was cleared: ${String(cause)}` }),
+      (cause: unknown) => this.setState({ problem: cause instanceof Error ? cause.message : String(cause) }),
     );
   };
 
@@ -59,7 +59,15 @@ export class ErrorBoundary extends Component<Props, State> {
             <button
               className="btn btn-ghost"
               onClick={() => {
-                rescueToFile().catch((cause: unknown) => this.setState({ problem: `No file was saved: ${String(cause)}` }));
+                rescueToFile().then(
+                  (complete) =>
+                    this.setState({
+                      problem: complete
+                        ? ""
+                        : "The file was saved, but the browser's database could not be read, so it may not hold everything. Reload and try again before clearing anything.",
+                    }),
+                  (cause: unknown) => this.setState({ problem: `No file was saved: ${String(cause)}` }),
+                );
               }}
             >
               Download my data

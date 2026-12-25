@@ -256,14 +256,22 @@ function collect(line: string, pattern: RegExp): number[] {
   return values;
 }
 
+/** "Daily intake reference: 2000 kcal", "*Reference intake of an average adult (8400 kJ/2000 kcal)", "doza zilnica de referinta". */
+const REFERENCE = /reference intake|intake reference|daily (?:value|intake)|average adult|\bconsum\w* (?:zilnic|de referinta)|\b(?:doza|aport\w*|necesar\w*) (?:zilnic|de referinta)|adult obisnuit|calorie diet|calories a day/;
+
 /** Rows below the energy label that can still be part of it: no keyword of their own. */
 function continuation(lines: string[], from: number): string {
   const out: string[] = [];
   for (const line of lines.slice(from, from + 3)) {
-    if (isRowLine(line) || SKIP_ROW.test(line) || SUBROW_START.test(line)) break;
+    if (isRowLine(line) || SKIP_ROW.test(line) || SUBROW_START.test(line) || REFERENCE.test(line)) break;
     out.push(line);
   }
   return out.join(" ");
+}
+
+/** "Calories 120" says all there is to say: the unit is in the name, so nothing below it is needed. */
+function caloriesStated(body: string): boolean {
+  return /\bcalor(?:ies|ii)\b/.test(body) && !/k\s*j\b/.test(body) && numbersIn(body).length > 0;
 }
 
 /**
@@ -298,7 +306,7 @@ function looseEnergy(lines: string[], column: number): { kcal: number | null; kj
   let kj: number | null = null;
 
   for (const line of lines) {
-    if (SUBROW_START.test(line)) continue;
+    if (SUBROW_START.test(line) || REFERENCE.test(line)) continue;
     if (kcal === null) kcal = atColumn(collect(line, KCAL_TOKEN), column);
     if (kj === null) kj = atColumn(collect(line, KJ_TOKEN), column);
     if (kcal !== null && kj !== null) break;
@@ -450,7 +458,8 @@ export function parseLabel(raw: string): LabelParse {
         // The row can be cut anywhere, even between a number and its unit, so
         // the lines that carry on from it are read with it. A number that says
         // kcal or kJ is believed before one that says nothing.
-        const rest = p === parts.length - 1 ? continuation(lines, i + 1) : "";
+        const next = p === parts.length - 1 ? continuation(lines, i + 1) : "";
+        const rest = caloriesStated(body) && !/^k\s*(?:cal|j)\b/.test(next) ? "" : next;
         const whole = rest === "" ? body : `${body} ${rest}`;
         let kjValue = atColumn(collect(whole, KJ_TOKEN), column);
         let kcalValue = atColumn(collect(whole, KCAL_TOKEN), column);

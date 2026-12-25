@@ -1,7 +1,7 @@
 import { IdbBackend } from "./idb.ts";
-import { appStore, STASH_PREFIX } from "./appStore.ts";
+import { appStore, stashedUnder, STASH_PREFIX } from "./appStore.ts";
 import { buildBackup, download } from "./backup.ts";
-import type { BackupFile } from "./backup.ts";
+import { quarantineOf } from "./records.ts";
 
 /**
  * Getting data out, and clearing it, when the app itself will not run. Works on
@@ -22,41 +22,74 @@ export const SECTIONS = {
 
 export type Section = keyof typeof SECTIONS;
 
-/** Saves everything to a file, including edits that were never written. */
-export async function rescueToFile(): Promise<void> {
-  const records = new Map<string, BackupFile["records"][number]>();
+/** Saves everything to a file, including edits that were never written. False when the database could not be read. */
+export async function rescueToFile(): Promise<boolean> {
+  const records = new Map<string, unknown>();
+  const unreadable = new Map<string, unknown>();
+  let complete = true;
   try {
-    for (const { id, value } of await (await IdbBackend.open()).readAll()) records.set(id, { id, value });
+    for (const record of await new IdbBackend().readAll()) {
+      const original = quarantineOf(record);
+      if (original) unreadable.set(original.id, original.value);
+      if (record.id.startsWith("quarantine/")) unreadable.set(record.id, record.value);
+      else records.set(record.id, record.value);
+    }
   } catch {
-    // The old keys, added below, may still have it.
+    // The old keys, which every backup includes, may still have it.
+    complete = false;
   }
   try {
-    for (const record of appStore().snapshot()) records.set(record.id, record);
+    for (const { id, value } of appStore().snapshot()) records.set(id, value);
+    for (const { id, value } of appStore().unreadable()) unreadable.set(id, value);
   } catch {
     // Never opened; the raw records are what there is.
   }
-  download(buildBackup([...records.values()]));
+  const list = (map: Map<string, unknown>) => [...map].map(([id, value]) => ({ id, value }));
+  download(buildBackup(list(records), list(unreadable)));
+  return complete;
 }
 
-export async function clearSection(section: Section): Promise<void> {
-  const { owns } = SECTIONS[section];
-  const backend = await IdbBackend.open();
-  const remove = (await backend.readAll()).map((r) => r.id).filter(owns);
-  await backend.commit([], () => ({ remove }));
-
-  // Unsaved edits would otherwise bring the same data back on reload.
-  for (const key of localKeys(STASH_PREFIX)) {
-    const edits = JSON.parse(window.localStorage.getItem(key) ?? "[]") as { id: string }[];
-    window.localStorage.setItem(key, JSON.stringify(edits.filter((e) => !owns(e.id))));
+/**
+ * Clears the database first. Only once that has worked do the copies outside it
+ * go, since until then they may be the only ones.
+ */
+async function clear(owns: (id: string) => boolean, clearLocal: () => void): Promise<void> {
+  try {
+    await new IdbBackend().commit("all", (latest) => ({ remove: [...latest.keys()].filter(owns) }));
+  } catch (cause) {
+    throw new Error(`Nothing was cleared: ${String(cause)}`);
+  }
+  try {
+    appStore().forget(owns);
+  } catch {
+    // Never opened, so there is nothing in it to forget.
+  }
+  try {
+    clearLocal();
+  } catch (cause) {
+    throw new Error(`The log was cleared, but not everything stored beside it: ${String(cause)}`);
   }
 }
 
+export function clearSection(section: Section): Promise<void> {
+  const { owns } = SECTIONS[section];
+  return clear(owns, () => {
+    // Unsaved edits would otherwise bring the same data back on reload.
+    for (const key of localKeys(STASH_PREFIX)) {
+      const edits = stashedUnder(key).filter((e) => !owns(e.id));
+      window.localStorage.setItem(key, JSON.stringify(edits));
+    }
+  });
+}
+
 /** Everything this app saved, old keys included. The original build's food journal and backup are not ours to delete. */
-export async function clearEverything(): Promise<void> {
-  for (const key of [...localKeys("ironlog."), ...localKeys(STASH_PREFIX)]) window.localStorage.removeItem(key);
-  const backend = await IdbBackend.open();
-  const remove = (await backend.readAll()).map((r) => r.id);
-  await backend.commit([], () => ({ remove }));
+export function clearEverything(): Promise<void> {
+  return clear(
+    () => true,
+    () => {
+      for (const key of [...localKeys("ironlog."), ...localKeys(STASH_PREFIX)]) window.localStorage.removeItem(key);
+    },
+  );
 }
 
 function localKeys(prefix: string): string[] {

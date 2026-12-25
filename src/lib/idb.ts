@@ -14,14 +14,19 @@ const OPEN_TIMEOUT_MS = 5000;
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("The browser's database did not respond.")), OPEN_TIMEOUT_MS);
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      reject(new Error("The browser's database did not respond."));
+    }, OPEN_TIMEOUT_MS);
     const request = indexedDB.open(DB_NAME, 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore(STORE, { keyPath: "id" });
     };
     request.onsuccess = () => {
       clearTimeout(timer);
-      resolve(request.result);
+      if (late) request.result.close();
+      else resolve(request.result);
     };
     request.onerror = () => {
       clearTimeout(timer);
@@ -37,17 +42,9 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+/** Connects when first used, and again whenever the connection was lost or never made. */
 export class IdbBackend implements Backend {
-  private db: IDBDatabase | null;
-
-  private constructor(db: IDBDatabase) {
-    this.db = null;
-    this.adopt(db);
-  }
-
-  static async open(): Promise<IdbBackend> {
-    return new IdbBackend(await openDatabase());
-  }
+  private db: IDBDatabase | null = null;
 
   private adopt(db: IDBDatabase): IDBDatabase {
     // A browser may close the connection (storage pressure, a newer version in
@@ -79,7 +76,7 @@ export class IdbBackend implements Backend {
     return found.filter((r) => r !== undefined);
   }
 
-  async commit(ids: string[], plan: (latest: Map<string, StoredRecord>) => Changes): Promise<void> {
+  async commit(ids: string[] | "all", plan: (latest: Map<string, StoredRecord>) => Changes): Promise<void> {
     const db = await this.connection();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE, "readwrite");
@@ -102,6 +99,11 @@ export class IdbBackend implements Backend {
         }
       };
 
+      if (ids === "all") {
+        const request = store.getAll() as IDBRequest<StoredRecord[]>;
+        request.onsuccess = () => write(new Map(request.result.map((r) => [r.id, r])));
+        return;
+      }
       if (ids.length === 0) {
         write(new Map());
         return;

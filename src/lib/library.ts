@@ -38,3 +38,37 @@ export function newExerciseId(name: string, custom: Exercise[], days: Record<str
 export function exerciseOf(id: string, catalog: Exercise[]): Exercise {
   return catalog.find((e) => e.id === id) ?? { id, name: "Unknown exercise", group: "Other" };
 }
+
+const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * Ids come from names, so two devices can give one id to two different
+ * exercises ("RDL" and "R.D.L."). Records arriving from elsewhere are rewritten
+ * so that each keeps its own sets. Doing it again finds the exercise that was
+ * added the first time.
+ */
+export function separateExercises(records: Map<string, unknown>, here: Exercise[]): Map<string, unknown> {
+  const arriving = (records.get("doc/exercises") ?? []) as Exercise[];
+  const taken = new Set([...here, ...arriving].map((e) => e.id));
+  const renamed = new Map<string, string>();
+  for (const exercise of arriving) {
+    const holder = here.find((e) => e.id === exercise.id);
+    if (!holder || sameName(holder.name, exercise.name)) continue;
+    let id = here.find((e) => sameName(e.name, exercise.name))?.id;
+    while (id === undefined) {
+      const free = `${exercise.id}-${uid().slice(0, 4)}`;
+      if (!taken.has(free)) id = free;
+    }
+    renamed.set(exercise.id, id);
+  }
+  if (renamed.size === 0) return records;
+
+  const out = new Map(records);
+  out.set("doc/exercises", arriving.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id })));
+  for (const [id, value] of records) {
+    if (!id.startsWith("workout/")) continue;
+    const day = value as DayLog;
+    out.set(id, { ...day, sets: day.sets.map((s) => ({ ...s, exerciseId: renamed.get(s.exerciseId) ?? s.exerciseId })) });
+  }
+  return out;
+}

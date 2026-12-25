@@ -34,16 +34,28 @@ export function same(a: unknown, b: unknown): boolean {
   return false;
 }
 
-/** Tallies: 250 ml tapped in each of two tabs is 500 ml, not a disagreement. */
-const TALLIES = new Set(["water", "cans"]);
+const NONE: ReadonlySet<string> = new Set();
 
 /**
- * Combines `mine` and `theirs`, which both started from `base`. Where both
- * changed the same thing differently, mine is kept and the conflict reported.
+ * Combines `mine` and `theirs`, two separate edits that both started from
+ * `base`. Where both changed the same thing differently, mine is kept and the
+ * conflict reported. Numbers under a `tallies` key are counts, so both changes
+ * are added, identical ones included.
  */
-export function merge3(base: unknown, mine: unknown, theirs: unknown, onConflict: OnConflict, path: Path = []): unknown {
-  if (same(mine, theirs) || same(base, theirs)) return mine;
+export function merge3(
+  base: unknown,
+  mine: unknown,
+  theirs: unknown,
+  onConflict: OnConflict,
+  tallies: ReadonlySet<string> = NONE,
+  path: Path = [],
+): unknown {
+  if (same(base, theirs)) return mine;
   if (same(base, mine)) return theirs;
+
+  if (typeof mine === "number" && typeof theirs === "number" && tallies.has(path[path.length - 1])) {
+    return Math.max(0, theirs + mine - (typeof base === "number" ? base : 0));
+  }
 
   // An empty list is both kinds at once, so the string test needs a real string.
   if (isEntryList(mine) && isEntryList(theirs)) {
@@ -58,15 +70,12 @@ export function merge3(base: unknown, mine: unknown, theirs: unknown, onConflict
     const from = isObject(base) ? base : {};
     const out: Record<string, unknown> = {};
     for (const key of new Set([...Object.keys(theirs), ...Object.keys(mine)])) {
-      const value = merge3(from[key], mine[key], theirs[key], onConflict, [...path, key]);
+      const value = merge3(from[key], mine[key], theirs[key], onConflict, tallies, [...path, key]);
       if (value !== undefined) out[key] = value;
     }
     return out;
   }
-  if (typeof mine === "number" && typeof theirs === "number" && TALLIES.has(path[path.length - 1])) {
-    return Math.max(0, theirs + mine - (typeof base === "number" ? base : 0));
-  }
-
+  if (same(mine, theirs)) return mine;
   onConflict(path, mine, theirs);
   return mine;
 }

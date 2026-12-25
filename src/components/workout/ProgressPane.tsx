@@ -501,7 +501,7 @@ export function ProgressPane({
               },
             ]}
             height={120}
-            yFormat={(v) => w(v)}
+            yFormat={(v) => formatWeight(v, unit)}
             xFormat={short}
             hideXAxis
             positions={dayPositions(bodyweight.length)}
