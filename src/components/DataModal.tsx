@@ -104,7 +104,7 @@ export function DataModal({ onClose }: Props) {
           </div>
 
           {loaded !== null && (
-            <div className="restore">
+            <div className="restore-file">
               <p className="modal-note">{describe(loaded)}</p>
               <div className="reset-list">
                 <button className="btn btn-primary" disabled={busy} onClick={() => void restore(loaded, "add")}>

@@ -1891,7 +1891,7 @@ dialog.modal::backdrop{background:none;}
 .file-btn{position:relative;cursor:pointer;}
 .file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer;font-size:0;}
 .file-btn:focus-within{outline:2px solid var(--accent);outline-offset:2px;}
-.restore{margin-top:12px;border-top:1px solid var(--border);padding-top:12px;}
+.restore-file{margin-top:12px;border-top:1px solid var(--border);padding-top:12px;}
 
 /* ---------- undo ---------- */
 /* High enough to clear the food tab's add bar, which sticks to the same edge. */
