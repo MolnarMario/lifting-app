@@ -34,7 +34,7 @@ export function FoodTab({ unit, active }: Props) {
   const [calendarOpen, setCalendarOpen] = useState(false);
   /** The day being scanned for, fixed when the scanner opens. Null while it is closed. */
   const [scanDate, setScanDate] = useState<string | null>(null);
-  const { days, goals, pantry, hidden, getDay, updateDay, setGoals, addFood, removeFood, restoreFood } = useFood();
+  const { days, goals, pantry, hidden, getDay, updateDay, setGoals, addFood, removeFood, restoreFood, returnFood } = useFood();
   const { undo, offerUndo, dismissUndo } = useUndo();
 
   // Per-kg targets need a weight; the most recent one on or before today is the
@@ -57,7 +57,7 @@ export function FoodTab({ unit, active }: Props) {
     removeFood(food.id);
     offerUndo({
       label: `${food.name} removed from the pantry`,
-      run: () => (builtIn ? restoreFood(food.id) : addFood(food)),
+      run: () => (builtIn ? restoreFood(food.id) : returnFood(food)),
     });
   }
 

@@ -398,13 +398,16 @@ const NUTRIENT = [ENERGY, SKIP_ROW, ...ROWS.map((row) => row.pattern), /\bsare\b
 /** Whether the panel is per serving and, when it says, how much one is. */
 function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | null {
   if (!SERVING.test(text)) return null;
-  const word = "(?:serving(?: size)?|portion|portie|portia)";
+  const word = "(?:serving|portion|portie|portia)\\b";
   const amount = "([\\dloi][\\dloi.,]*)\\s*(g|ml)\\b";
   // "Serving size 2/3 cup (55 g)", "per portie (30 g)", "per 30 g serving". An
   // amount that belongs to a nutrient, as in "per serving Total Fat 3 g" or
   // "Fat 3 g per serving", is not the serving's.
+  const after = (words: string) => new RegExp(`\\b${words}(?:(?!${NUTRIENT})[^\\n])*?${amount}`).exec(text);
+  // A stated size first: "4 servings per container (120 g)" may come before it.
   const match =
-    new RegExp(`\\b${word}(?:(?!${NUTRIENT})[^\\n])*?${amount}`).exec(text) ??
+    after("serving size\\b") ??
+    after(word) ??
     new RegExp(`(?:^(?:(?!${NUTRIENT})[^\\n])*?|\\b(?:per|pe|la) |\\()${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`, "m").exec(text);
   const size = match === null ? null : parseNumber(repairDigits(match[1]));
   return { size: size !== null && size > 0 ? size : null, unit: match?.[2] === "ml" ? "ml" : "g" };

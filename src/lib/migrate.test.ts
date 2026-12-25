@@ -294,4 +294,13 @@ const LEGACY: Saved = {
   const done = { ...after, "ironlog.food.v1": { days: { "2025-06-01": { entries: [{ id: "e1", foodId: "", name: "Potatoes", qty: 200 }], water: 0 } } } };
   const other = await start(done);
   check("one that did come across is not", migrationAvailable(other.store, other.read), false);
+
+  // No days in it at all.
+  const pantry = { foods: [{ id: "k9", name: "Kefir", cat: "Other", type: "liquid", kcal: 50, fat: 2, carbs: 4, fiber: 0, protein: 3 }], days: {}, goal: { protein: 180 } };
+  const quiet = await start({ ...after, "macroJournal.v1": pantry });
+  check("a skipped pantry is offered too", migrationAvailable(quiet.store, quiet.read), true);
+  await runMigration(quiet.store, quiet.read);
+  check("and arrives", [quiet.store.view("doc").foods.map((f) => f.name), quiet.store.view("doc").goals.protein, quiet.store.view("doc").goals.kcal], [["Kefir"], 180, 2000]);
+  const had = await start({ ...after, "macroJournal.v1": pantry, "ironlog.food.v1": { foods: pantry.foods, days: {}, goal: {}, removedFoods: [] } });
+  check("but not when it came across", migrationAvailable(had.store, had.read), false);
 }

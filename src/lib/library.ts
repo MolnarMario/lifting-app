@@ -19,18 +19,19 @@ export function buildLibrary(custom: Exercise[], hiddenIds: string[]): Library {
 }
 
 /**
- * An id for a new exercise: the name's slug, so it stays readable, or the slug
- * with a suffix if anything has ever used it. That includes ids found only on
- * logged sets, since earlier versions deleted definitions outright and a new
- * exercise must not pick up a deleted one's history.
+ * An id for a new exercise: the name, to stay readable, and a suffix, since
+ * another tab or device may be adding a different exercise whose name shortens
+ * to the same thing. It is checked against the ids on logged sets too, as
+ * earlier versions deleted definitions outright and a new exercise must not
+ * pick up a deleted one's history.
  */
 export function newExerciseId(name: string, custom: Exercise[], days: Record<string, DayLog>): string {
-  const slug = slugify(name);
   const taken = new Set(custom.map((e) => e.id));
   for (const day of Object.values(days)) for (const set of day.sets) taken.add(set.exerciseId);
 
-  let id = "cx-" + (slug === "" ? uid() : slug);
-  while (taken.has(id)) id = `cx-${slug}-${uid().slice(0, 4)}`;
+  const fresh = () => ["cx", slugify(name), uid().slice(0, 6)].filter((part) => part !== "").join("-");
+  let id = fresh();
+  while (taken.has(id)) id = fresh();
   return id;
 }
 
@@ -42,10 +43,10 @@ export function exerciseOf(id: string, catalog: Exercise[]): Exercise {
 const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /**
- * Ids come from names, so two devices can give one id to two different
- * exercises ("RDL" and "R.D.L."). Records arriving from elsewhere are rewritten
- * so that each keeps its own sets. Doing it again finds the exercise that was
- * added the first time.
+ * Records arriving from elsewhere, rewritten so every set stays with its own
+ * exercise. The name decides which that is: one id can stand for two exercises
+ * (earlier versions made ids from names, and "RDL" and "R.D.L." shorten alike),
+ * and one exercise can have two ids when it was added on two devices.
  */
 export function separateExercises(records: Map<string, unknown>, here: Exercise[]): Map<string, unknown> {
   const arriving = (records.get("doc/exercises") ?? []) as Exercise[];
@@ -53,18 +54,21 @@ export function separateExercises(records: Map<string, unknown>, here: Exercise[
   const renamed = new Map<string, string>();
   for (const exercise of arriving) {
     const holder = here.find((e) => e.id === exercise.id);
-    if (!holder || sameName(holder.name, exercise.name)) continue;
+    if (holder && sameName(holder.name, exercise.name)) continue;
     let id = here.find((e) => sameName(e.name, exercise.name))?.id;
+    if (id === undefined && !holder) continue;
     while (id === undefined) {
-      const free = `${exercise.id}-${uid().slice(0, 4)}`;
+      const free = `${exercise.id}-${uid().slice(0, 6)}`;
       if (!taken.has(free)) id = free;
     }
+    taken.add(id);
     renamed.set(exercise.id, id);
   }
   if (renamed.size === 0) return records;
 
   const out = new Map(records);
-  out.set("doc/exercises", arriving.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id })));
+  const exercises = arriving.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id }));
+  out.set("doc/exercises", exercises.filter((e, i) => exercises.findIndex((other) => other.id === e.id) === i));
   for (const [id, value] of records) {
     if (!id.startsWith("workout/")) continue;
     const day = value as DayLog;

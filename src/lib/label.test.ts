@@ -88,6 +88,10 @@ check("a joined header and row leave the serving size unknown", [
   servingOf("Amount per serving Calories 120 Total Fat 3 g"),
   servingOf("Amount per serving\nCalories 120\nTotal Fat 3 g per serving"),
 ], [["serving", null], ["serving", null]]);
+check("the container is not the serving", [
+  servingOf("4 servings per container (120 g)\nServing size (30 g)\nCalories 100"),
+  servingOf("4 servings per container (120 g)\nAmount per serving\nCalories 100"),
+], [["serving", 30], ["serving", null]]);
 check("a serving size on a joined line is still read", [
   servingOf("Serving size 2/3 cup (55 g) Amount per serving Calories 230 Total Fat 8 g"),
   servingOf("Calories per 30 g serving 120\nTotal Fat 3 g"),

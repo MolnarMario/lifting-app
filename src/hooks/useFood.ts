@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useRecords } from "./useRecords";
 import { appStore } from "../lib/appStore";
 import { DEFAULT_FOODS } from "../data/foods";
-import { emptyFoodDay } from "../lib/food";
+import { putFoodBack, emptyFoodDay } from "../lib/food";
 import type { Food, FoodDay, FoodGoals } from "../lib/food";
 
 function updateDay(key: string, patch: (day: FoodDay) => FoodDay) {
@@ -15,6 +15,11 @@ function setGoals(patch: Partial<FoodGoals>) {
 
 function addFood(food: Food) {
   appStore().update<Food[]>("doc/foods", (foods) => [...foods, food]);
+}
+
+/** Reverses the removal of a custom food. */
+function returnFood(food: Food) {
+  appStore().update<Food[]>("doc/foods", (foods) => putFoodBack(foods, food));
 }
 
 /** Custom foods are dropped outright; built-ins are only hidden. */
@@ -43,5 +48,5 @@ export function useFood() {
 
   const getDay = useCallback((key: string): FoodDay => days[key] ?? emptyFoodDay(), [days]);
 
-  return { days, goals, pantry, hidden, getDay, updateDay, setGoals, addFood, removeFood, restoreFood };
+  return { days, goals, pantry, hidden, getDay, updateDay, setGoals, addFood, removeFood, restoreFood, returnFood };
 }

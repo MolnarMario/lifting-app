@@ -1,8 +1,9 @@
 import { fillIn, merge3, setAt } from "./merge.ts";
-import { MemoryBackend, RecordStore, UncheckedError } from "./records.ts";
+import { GENERATION, MemoryBackend, RecordStore, UncheckedError, newGeneration, sectionOf } from "./records.ts";
 import type { Channel, Stash, StashedEdit } from "./records.ts";
 import type { DayLog, Exercise, SetEntry } from "./types.ts";
 import type { Food, FoodDay, FoodGoals } from "./food.ts";
+import { newExerciseId } from "./library.ts";
 import { check } from "./testing.ts";
 
 const set = (id: string, over: Partial<SetEntry> = {}): SetEntry => ({
@@ -314,6 +315,14 @@ function shelf() {
     workout(store, DAY).sets.map(nameOf),
     workout(store, "2026-09-01").sets.map(nameOf),
   ], [["R.D.L.", "RDL", "Sled"], ["RDL"], ["R.D.L.", "Sled"]]);
+
+  // The other way round: one exercise, added on two devices.
+  await store.mergeIn([
+    { id: "doc/exercises", value: [named("cx-sled-k2m4p6", "Sled")] },
+    { id: "workout/2026-09-02", value: { sets: [set("z", { exerciseId: "cx-sled-k2m4p6" })] } },
+  ]);
+  check("an exercise both devices have keeps one history", [store.view("doc").exercises.length, workout(store, "2026-09-02").sets[0].exerciseId], [3, "cx-sled"]);
+  check("names that shorten alike get their own ids", newExerciseId("RDL", [], {}) === newExerciseId("R.D.L.", [], {}), false);
 }
 
 {
@@ -436,4 +445,43 @@ function shelf() {
   check("a restore that cannot be checked is not called a failed one", [cause instanceof UncheckedError, backend.records.has(`workout/${DAY}`)], [true, true]);
   await store.flush();
   check("and shows once the database reads again", [workout(store, DAY).sets.length, store.getStatus().error], [1, null]);
+}
+
+{
+  // Only the workouts are cleared, from the crash screen of another tab.
+  const backend = new MemoryBackend();
+  const store = await RecordStore.open(backend);
+  backend.full = true;
+  addSet(store, DAY, set("a"));
+  drink(store);
+  await settle();
+  backend.full = false;
+  await backend.commit("all", (latest) => ({
+    remove: [...latest.keys()].filter((id) => sectionOf(id) === "workouts"),
+    put: [newGeneration(latest.get(GENERATION), ["workouts"])],
+  }));
+  await store.flush();
+  check("clearing one section drops only its waiting edits", [
+    Object.keys(store.view("workout")), water(store), backend.records.has(`workout/${DAY}`), store.getStatus().unsaved,
+  ], [[], 250, false, []]);
+}
+
+{
+  // The write landed as the tab closed, and the next one cannot open the database until it crashes.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const one = await RecordStore.open(backend, { stash: between.join() });
+  drink(one);
+  one.stashPending();
+  const left = structuredClone(between.kept.get("t1")!);
+  await one.flush();
+  between.kept.set("t1", left);
+  between.close("t1");
+  backend.down = true;
+  const two = await RecordStore.open(backend, { stash: between.join() });
+  drink(two, 100);
+  await settle();
+  backend.down = false;
+  const saved = two.overlay(await backend.readAll()).get(`food/${DAY}`) as FoodDay;
+  check("a rescue does not repeat an edit that was saved", saved.water, 350);
 }

@@ -266,3 +266,10 @@ export function slugFood(name: string): string {
   const slug = slugify(name);
   return "cf-" + (slug === "" ? uid() : slug);
 }
+
+/** Undoes a removal, unless the same food was added again. If only its id was taken since, it gets a new one. */
+export function putFoodBack(foods: Food[], food: Food): Food[] {
+  if (foods.some((f) => f.name.trim().toLowerCase() === food.name.trim().toLowerCase())) return foods;
+  const taken = foods.some((f) => f.id === food.id);
+  return [...foods, taken ? { ...food, id: `${food.id}-${uid().slice(0, 6)}` } : food];
+}

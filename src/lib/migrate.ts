@@ -653,15 +653,24 @@ function legacyFood(read: ReadRaw): LegacyFood | null {
  */
 function foodWasSkipped(store: RecordStore, food: LegacyFood): boolean {
   const saved = store.view("food");
-  const days = Object.entries(migrateFood(food, emptyReport()).days);
-  return (
-    days.length > 0 &&
-    !days.some(([date, day]) => {
+  const plan = migrateFood(food, emptyReport());
+  const days = Object.entries(plan.days);
+  if (days.length > 0) {
+    return !days.some(([date, day]) => {
       const now = saved[date];
       if (!now) return false;
       if (day.entries.length > 0) return day.entries.some((e) => now.entries.some((n) => n.id === e.id));
       return (day.water > 0 && now.water === day.water) || (day.bw !== null && now.bw === day.bw);
-    })
+    });
+  }
+  // Only a pantry or goals: skipped if none of it is here.
+  const { foods, removedFoods, goals } = store.view("doc");
+  const targets = (Object.keys(plan.goal) as (keyof FoodGoals)[]).filter((key) => plan.goal[key] !== null);
+  return (
+    plan.foods.length + plan.removedFoods.length + targets.length > 0 &&
+    !plan.foods.some((f) => foods.some((n) => n.id === f.id)) &&
+    !plan.removedFoods.some((id) => removedFoods.includes(id)) &&
+    !targets.some((key) => goals[key] === plan.goal[key])
   );
 }
 

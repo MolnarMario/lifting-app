@@ -2,7 +2,7 @@ import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { ConfirmButton } from "./ConfirmButton";
 import { SECTIONS, clearEverything, clearSection, rescueToFile } from "../lib/reset";
-import type { Section } from "../lib/reset";
+import type { Section } from "../lib/records";
 
 interface Props {
   children: ReactNode;
@@ -83,14 +83,17 @@ export class ErrorBoundary extends Component<Props, State> {
             <summary>The same error keeps coming back</summary>
             <p className="modal-note">
               Something in the saved data is probably causing it. Clear the part that was on screen
-              when it broke and leave the rest. Cleared data is only in the file you downloaded.
+              when it broke and leave the rest. It is then gone from the log, so download your data
+              first. If you used an earlier version of Ironlog, what that version saved stays on this
+              device and in every backup; clearing everything removes it too, apart from the food
+              journal of the very first version.
             </p>
             <div className="reset-list">
               {(Object.keys(SECTIONS) as Section[]).map((key) => (
                 <ConfirmButton
                   key={key}
-                  label={`Clear: ${SECTIONS[key].label}`}
-                  confirm={`Delete ${SECTIONS[key].label.toLowerCase()} for good?`}
+                  label={`Clear: ${SECTIONS[key]}`}
+                  confirm={`Clear ${SECTIONS[key].toLowerCase()} from the log?`}
                   onConfirm={() => this.clear(clearSection(key))}
                 />
               ))}

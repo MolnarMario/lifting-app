@@ -1,29 +1,21 @@
 import { IdbBackend } from "./idb.ts";
 import { appStore, stashedUnder, STASH_PREFIX } from "./appStore.ts";
 import { buildBackup, download } from "./backup.ts";
-import { GENERATION, quarantineOf } from "./records.ts";
-import type { StoredRecord } from "./records.ts";
+import { GENERATION, newGeneration, quarantineOf, sectionOf } from "./records.ts";
+import type { Section, StoredRecord } from "./records.ts";
+import { codecFor } from "./normalize.ts";
 import { noteHandled, OLD_KEYS } from "./migrate.ts";
-import { uid } from "./format.ts";
 
 /**
  * Getting data out, and clearing it, when the app itself will not run. Works on
  * the raw records, since reading them the normal way may be what broke.
  */
 
-export const SECTIONS = {
-  workouts: { label: "Workouts", owns: (id: string) => id.startsWith("workout/") },
-  food: {
-    label: "Food, goals and pantry",
-    owns: (id: string) => id.startsWith("food/") || ["doc/goals", "doc/foods", "doc/removedFoods"].includes(id),
-  },
-  exercises: {
-    label: "Your exercises and maxes",
-    owns: (id: string) => ["doc/exercises", "doc/removedExercises", "doc/maxes"].includes(id),
-  },
-} as const;
-
-export type Section = keyof typeof SECTIONS;
+export const SECTIONS: Record<Section, string> = {
+  workouts: "Workouts",
+  food: "Food, goals and pantry",
+  exercises: "Your exercises and maxes",
+};
 
 /** Saves everything to a file, including edits that were never written. False when the database could not be read. */
 export async function rescueToFile(): Promise<boolean> {
@@ -63,11 +55,11 @@ export async function rescueToFile(): Promise<boolean> {
  */
 async function clear(
   owns: (id: string) => boolean,
-  note: (latest: Map<string, StoredRecord>) => StoredRecord,
+  notes: (latest: Map<string, StoredRecord>) => StoredRecord[],
   clearLocal: () => void,
 ): Promise<void> {
   try {
-    await new IdbBackend().commit("all", (latest) => ({ remove: [...latest.keys()].filter(owns), put: [note(latest)] }));
+    await new IdbBackend().commit("all", (latest) => ({ remove: [...latest.keys()].filter(owns), put: notes(latest) }));
   } catch (cause) {
     throw new Error(`Nothing was cleared: ${String(cause)}`);
   }
@@ -84,8 +76,12 @@ async function clear(
 }
 
 export function clearSection(section: Section): Promise<void> {
-  const { owns } = SECTIONS[section];
-  return clear(owns, (latest) => noteHandled(latest, OLD_KEYS[section]), () => {
+  const owns = (id: string) => codecFor(id) !== null && sectionOf(id) === section;
+  const notes = (latest: Map<string, StoredRecord>) => [
+    newGeneration(latest.get(GENERATION), [section]),
+    noteHandled(latest, OLD_KEYS[section]),
+  ];
+  return clear(owns, notes, () => {
     // Unsaved edits would otherwise bring the same data back on reload.
     for (const key of localKeys(STASH_PREFIX)) {
       const edits = stashedUnder(key).filter((e) => !owns(e.id));
@@ -98,7 +94,7 @@ export function clearSection(section: Section): Promise<void> {
 export function clearEverything(): Promise<void> {
   return clear(
     () => true,
-    () => ({ id: GENERATION, rev: uid(), value: uid() }),
+    (latest) => [newGeneration(latest.get(GENERATION))],
     () => {
       for (const key of [...localKeys("ironlog."), ...localKeys(STASH_PREFIX)]) window.localStorage.removeItem(key);
     },
