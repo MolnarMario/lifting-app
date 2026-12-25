@@ -1,4 +1,5 @@
 import { ClipboardList, Layers, Utensils } from "lucide-react";
+import { TabList } from "./TabList";
 import type { TabKey } from "../lib/types";
 
 interface Props {
@@ -12,21 +13,16 @@ const TABS: { key: TabKey; label: string; Icon: typeof ClipboardList }[] = [
   { key: "food", label: "Food", Icon: Utensils },
 ];
 
+const ITEMS = TABS.map(({ key, label, Icon }) => ({
+  key,
+  label: (
+    <>
+      <Icon aria-hidden="true" />
+      {label}
+    </>
+  ),
+}));
+
 export function Tabs({ tab, onTabChange }: Props) {
-  return (
-    <div className="tabs" role="tablist" aria-label="Sections">
-      {TABS.map(({ key, label, Icon }) => (
-        <button
-          key={key}
-          role="tab"
-          aria-selected={tab === key}
-          className={tab === key ? "on" : ""}
-          onClick={() => onTabChange(key)}
-        >
-          <Icon aria-hidden="true" />
-          {label}
-        </button>
-      ))}
-    </div>
-  );
+  return <TabList id="main" label="Sections" tabs={ITEMS} value={tab} onChange={onTabChange} className="tabs" />;
 }

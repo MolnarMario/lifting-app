@@ -11,11 +11,11 @@ import { GROUP_COLOR, GROUP_STACK, VIZ } from "../charts/palette";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useFood } from "../../hooks/useFood";
 import type { DayMap } from "../../hooks/useDays";
-import type { Maxes } from "../../hooks/useMaxes";
 import {
   bodyweightSeries,
   dataBounds,
   e1rmSeries,
+  mostLoggedLift,
   personalRecords,
   sessionHeatmap,
   timedIn,
@@ -23,21 +23,31 @@ import {
   weeklySetsByGroup,
   weeklyVolume,
 } from "../../lib/stats";
-import { alphaForHalfLife, daysBetween, ema, weekStart } from "../../lib/chart";
+import { alphaForHalfLife, dayPositions, daysBetween, ema, weekSpans, weekStart } from "../../lib/chart";
 import {
+  addDays,
+  dateLabeler,
   formatDateLong,
   formatDateShort,
   formatDuration,
   formatWeight,
   fromKg,
 } from "../../lib/format";
-import type { Exercise, Unit } from "../../lib/types";
+import type { Exercise, Maxes, Unit } from "../../lib/types";
+
+export type VolumeScope = "all" | "lift";
 
 interface Props {
   days: DayMap;
+  /** What can be picked. */
   library: Exercise[];
+  /** Every definition, removed ones included, so old sets keep their group and timing. */
+  catalog: Exercise[];
   maxes: Maxes;
   unit: Unit;
+  today: string;
+  volumeScope: VolumeScope;
+  onVolumeScopeChange: (next: VolumeScope) => void;
   onOpenDay: (date: string) => void;
 }
 
@@ -47,6 +57,9 @@ const MAX_FOR: Record<string, keyof Maxes> = {
   "def-bench-press": "bench",
   "def-deadlift": "deadlift",
 };
+
+/** Five years of columns. Past that the grid is thousands of squares nobody can take in at once. */
+const HEAT_WEEKS = 260;
 
 /** How many records the card lists before it starts costing more than it gives. */
 const PR_ROWS = 8;
@@ -59,43 +72,34 @@ function compact(value: number): string {
   return String(Math.round(value));
 }
 
-export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
+export function ProgressPane({
+  days,
+  library,
+  catalog,
+  maxes,
+  unit,
+  today,
+  volumeScope,
+  onVolumeScopeChange,
+  onOpenDay,
+}: Props) {
   const [rangeKey, setRangeKey] = useLocalStorage<RangeKey>("ironlog.progress.range", "12w");
   const [liftId, setLiftId] = useLocalStorage<string>("ironlog.progress.lift", "");
-  const [volumeScope, setVolumeScope] = useState<"all" | "lift">("all");
   const [picking, setPicking] = useState(false);
 
-  const { state: food } = useFood();
+  const { days: foodDays } = useFood();
 
   const range = useMemo(
-    () => resolveRange(isRangeKey(rangeKey) ? rangeKey : "12w", dataBounds(days, food.days)?.from ?? null),
-    [rangeKey, days, food.days],
+    () => resolveRange(isRangeKey(rangeKey) ? rangeKey : "12w", dataBounds(days, foodDays)?.from ?? null, today),
+    [rangeKey, days, foodDays, today],
   );
 
-  /**
-   * The lift the chart opens on: whichever has been logged most, so the first
-   * thing shown is the one there is most to say about. Timed holds are skipped
-   * — a plank has no meaningful one-rep max.
-   */
-  const defaultLift = useMemo(() => {
-    const timed = new Set(library.filter((e) => e.timed).map((e) => e.id));
-    const counts = new Map<string, number>();
-    for (const day of Object.values(days)) {
-      for (const s of day.sets) {
-        if (timed.has(s.exerciseId)) continue;
-        counts.set(s.exerciseId, (counts.get(s.exerciseId) ?? 0) + 1);
-      }
-    }
-    let best = "";
-    let bestCount = 0;
-    for (const [id, count] of counts) {
-      if (count > bestCount) {
-        best = id;
-        bestCount = count;
-      }
-    }
-    return best || library.find((e) => !e.timed)?.id || "";
-  }, [days, library]);
+  const short = useMemo(() => dateLabeler(range.from, range.to), [range]);
+  const isTimed = useMemo(() => timedIn(catalog), [catalog]);
+
+  // The chart opens on whichever lift has been logged most, so the first thing
+  // shown is the one there is most to say about.
+  const defaultLift = useMemo(() => mostLoggedLift(days, library, isTimed), [days, library, isTimed]);
 
   // The picker never offers a timed hold, but the saved choice is only a string
   // in storage; a plank would chart its seconds as reps and invent a 1RM.
@@ -103,7 +107,6 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
   const lift = library.find((e) => e.id === activeLift) ?? null;
   const nameOf = useMemo(() => new Map(library.map((e) => [e.id, e.name])), [library]);
 
-  const isTimed = useMemo(() => timedIn(library), [library]);
   const kpis = useMemo(() => trainingKpis(days, range, isTimed), [days, range, isTimed]);
 
   // Two series on purpose: the scoped one belongs to the volume card's own
@@ -118,17 +121,22 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
     [volume, days, range, volumeScope, activeLift, isTimed],
   );
   const byGroup = useMemo(
-    () => weeklySetsByGroup(days, library, range, GROUP_STACK),
-    [days, library, range],
+    () => weeklySetsByGroup(days, catalog, range, GROUP_STACK),
+    [days, catalog, range],
   );
-  const heat = useMemo(() => sessionHeatmap(days, range), [days, range]);
+  const heatFrom = addDays(range.to, 1 - HEAT_WEEKS * 7);
+  const heatCut = heatFrom > range.from;
+  const heat = useMemo(
+    () => sessionHeatmap(days, heatCut ? { from: heatFrom, to: range.to } : range),
+    [days, range, heatCut, heatFrom],
+  );
   const records = useMemo(
-    () => personalRecords(days, library, range.from),
-    [days, library, range.from],
+    () => personalRecords(days, library, range, isTimed),
+    [days, library, range, isTimed],
   );
   const e1rm = useMemo(
-    () => (activeLift ? e1rmSeries(days, activeLift, range) : []),
-    [days, activeLift, range],
+    () => (activeLift ? e1rmSeries(days, activeLift, range, isTimed) : []),
+    [days, activeLift, range, isTimed],
   );
 
   // Weekly session counts, for the sparkline under the sessions tile.
@@ -142,7 +150,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
     return volume.map((v) => counts.get(v.week) ?? 0);
   }, [days, range, volume]);
 
-  const bodyweight = useMemo(() => bodyweightSeries(food.days, range), [food.days, range]);
+  const bodyweight = useMemo(() => bodyweightSeries(foodDays, range), [foodDays, range]);
   const bwTrend = useMemo(() => ema(bodyweight, alphaForHalfLife(10)), [bodyweight]);
   const hasBodyweight = bodyweight.some((d) => d.value !== null);
 
@@ -166,7 +174,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
       <RangeSeg
         value={isRangeKey(rangeKey) ? rangeKey : "12w"}
         onChange={setRangeKey}
-        note={`${daysBetween(range.from, range.to) + 1} days · ${formatDateShort(range.from)} — ${formatDateShort(range.to)}`}
+        note={`${daysBetween(range.from, range.to) + 1} days · ${short(range.from)} — ${short(range.to)}`}
       />
 
       <div className="month-stats">
@@ -211,11 +219,12 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
         }
         table={{
           head: ["Date", "Top set", `Estimated 1RM (${unit})`],
-          rows: e1rm.map((p) => [
-            formatDateShort(p.key),
-            `${w(p.weight)} × ${p.reps}`,
-            w(p.e1rm) + (p.pr ? " (PR)" : ""),
-          ]),
+          onOpenDay,
+          rows: () =>
+            e1rm.map((p) => ({
+              day: p.key,
+              cells: [short(p.key), `${w(p.weight)} × ${p.reps}`, w(p.e1rm) + (p.pr ? " (PR)" : "")],
+            })),
         }}
         empty={
           !lift
@@ -238,7 +247,8 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
           highlight={e1rm.map((p, i) => (p.pr ? i : -1)).filter((i) => i >= 0)}
           refLines={hasManualMax ? [{ value: manualMax, label: "" }] : []}
           yFormat={(v) => w(v)}
-          xFormat={formatDateShort}
+          xFormat={short}
+          groupBy="max"
           tip={(i) => {
             const p = e1rm[i];
             if (!p) return null;
@@ -246,7 +256,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
               head: formatDateLong(p.key),
               rows: [
                 { label: "Top set", value: `${w(p.weight)} ${unit} × ${p.reps}` },
-                { label: p.pr ? "Estimated 1RM · PR" : "Estimated 1RM", value: `${w(p.e1rm)} ${unit}` },
+                { label: p.pr ? "Estimated 1RM · all-time best" : "Estimated 1RM", value: `${w(p.e1rm)} ${unit}` },
               ],
             };
           }}
@@ -326,7 +336,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
                     </td>
                     <td className="ralign">
                       <button className="mc-ub" onClick={() => onOpenDay(pr.key)}>
-                        {formatDateShort(pr.key)}
+                        {formatDateShort(pr.key, pr.key.slice(0, 4) !== today.slice(0, 4))}
                       </button>
                     </td>
                   </tr>
@@ -363,7 +373,8 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
                 key={key}
                 className={volumeScope === key ? "seg-opt on" : "seg-opt"}
                 style={{ fontSize: 10, padding: "3px 8px" }}
-                onClick={() => setVolumeScope(key)}
+                aria-pressed={volumeScope === key}
+                onClick={() => onVolumeScopeChange(key)}
               >
                 {label}
               </button>
@@ -373,7 +384,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
         summary={`Weekly training volume in ${unit}, ${scopedVolume.length} weeks.`}
         table={{
           head: ["Week of", `Volume (${unit})`],
-          rows: scopedVolume.map((v) => [formatDateShort(v.week), Math.round(fromKg(v.value, unit))]),
+          rows: () => scopedVolume.map((v) => ({ cells: [short(v.week), Math.round(fromKg(v.value, unit))] })),
         }}
         empty={kpis.sessions === 0 ? "Nothing logged in this range yet." : null}
       >
@@ -383,12 +394,12 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
             { label: "Volume", color: VIZ[0], data: scopedVolume.map((v) => fromKg(v.value, unit)) },
           ]}
           yFormat={compact}
-          xFormat={formatDateShort}
+          xFormat={short}
           tip={(i) => {
             const week = scopedVolume[i];
             if (!week) return null;
             return {
-              head: `Week of ${formatDateShort(week.week)}`,
+              head: `Week of ${short(week.week)}`,
               rows: [
                 {
                   label: "Volume",
@@ -407,13 +418,10 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
         title="Weekly sets per group"
         note={`${GROUP_STACK.length} groups`}
         legend={GROUP_STACK.map((g) => ({ label: g, color: GROUP_COLOR[g] }))}
-        summary="Hard sets per muscle group per week."
+        summary="Sets logged per muscle group per week."
         table={{
           head: ["Week of", ...GROUP_STACK],
-          rows: byGroup.map((w2) => [
-            formatDateShort(w2.week),
-            ...GROUP_STACK.map((g) => w2.value[g] ?? 0),
-          ]),
+          rows: () => byGroup.map((w2) => ({ cells: [short(w2.week), ...GROUP_STACK.map((g) => w2.value[g] ?? 0)] })),
         }}
         empty={kpis.sessions === 0 ? "Nothing logged in this range yet." : null}
       >
@@ -425,7 +433,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
             data: byGroup.map((w2) => w2.value[g] ?? 0),
           }))}
           yFormat={(v) => String(Math.round(v))}
-          xFormat={formatDateShort}
+          xFormat={short}
           tip={(i) => {
             const week = byGroup[i];
             if (!week) return null;
@@ -435,7 +443,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
               color: GROUP_COLOR[g],
             }));
             return {
-              head: `Week of ${formatDateShort(week.week)}`,
+              head: `Week of ${short(week.week)}`,
               rows:
                 rows.length > 0
                   ? rows
@@ -444,8 +452,8 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
           }}
         />
         <p className="chart-hint">
-          Weekly hard sets is the number most programmes are written around — easier to steer than
-          tonnage, since it does not move when the weight does.
+          Every logged set counts, warm-ups included. Programmes usually count only the hard ones, so
+          expect this to read higher.
         </p>
       </ChartFrame>
 
@@ -456,6 +464,7 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
         empty={kpis.sessions === 0 ? "Log a session to start the grid." : null}
       >
         <Heatmap cells={heat.cells} weeks={heat.weeks} onPick={onOpenDay} />
+        {heatCut && <p className="chart-hint">Showing the last five years. The calendar has the rest.</p>}
       </ChartFrame>
 
       {hasBodyweight && kpis.sessions > 0 && (
@@ -463,6 +472,15 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
           title="Bodyweight vs volume"
           note="Shared timeline"
           summary="Bodyweight trend above, weekly training volume below, on one shared timeline."
+          table={{
+            head: ["Week of", `Bodyweight trend (${unit})`, `Volume (${unit})`],
+            rows: () =>
+              volume.map((v) => {
+                const last = Math.min(bwTrend.length - 1, daysBetween(range.from, v.week) + 6);
+                const trend = bwTrend[last] ?? null;
+                return { cells: [short(v.week), trend === null ? "—" : w(trend), Math.round(fromKg(v.value, unit))] };
+              }),
+          }}
           empty={null}
         >
           <LineChart
@@ -484,7 +502,9 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
             ]}
             height={120}
             yFormat={(v) => w(v)}
-            xFormat={() => ""}
+            xFormat={short}
+            hideXAxis
+            positions={dayPositions(bodyweight.length)}
             tip={(i) => {
               const d = bodyweight[i];
               const t = bwTrend[i];
@@ -507,13 +527,14 @@ export function ProgressPane({ days, library, maxes, unit, onOpenDay }: Props) {
               { label: "Volume", color: VIZ[0], data: volume.map((v) => fromKg(v.value, unit)) },
             ]}
             height={120}
+            spans={weekSpans(volume.map((v) => v.week), range.from, range.to)}
             yFormat={compact}
-            xFormat={formatDateShort}
+            xFormat={short}
             tip={(i) => {
               const week = volume[i];
               if (!week) return null;
               return {
-                head: `Week of ${formatDateShort(week.week)}`,
+                head: `Week of ${short(week.week)}`,
                 rows: [
                   {
                     label: "Volume",

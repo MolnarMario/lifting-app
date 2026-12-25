@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 export interface LegendItem {
@@ -9,6 +10,20 @@ export interface LegendItem {
   dashed?: boolean;
 }
 
+export interface TableRow {
+  cells: (string | number)[];
+  /** The day this row is about, when it can be opened. */
+  day?: string;
+}
+
+export interface ChartTable {
+  head: string[];
+  /** Called only once the table is opened, so a closed one costs nothing. */
+  rows: () => TableRow[];
+  /** Makes the first cell of rows with a day a button that opens it. */
+  onOpenDay?: (day: string) => void;
+}
+
 interface Props {
   title: string;
   /** Small right-aligned note in the card head — usually the range or a total. */
@@ -17,16 +32,17 @@ interface Props {
   /** Sentence describing the chart for screen readers and for the empty state. */
   summary: string;
   /** The same data in text, so the chart is never the only way to read it. */
-  table?: { head: string[]; rows: (string | number)[][] };
+  table?: ChartTable;
   /** When set, the chart is replaced by this message. */
   empty?: string | null;
   children: ReactNode;
 }
 
 /**
- * The shell every chart sits in: card, heading, legend, and the screen-reader
+ * The shell every chart sits in: card, heading, legend, and the same data as a
  * table. Written once here so no individual chart can forget the accessible
- * half — the SVG itself is always aria-hidden and the table carries the data.
+ * half — the SVG itself is always aria-hidden and the table carries the data,
+ * and the way to a day for anyone not using a pointer.
  *
  * A legend is drawn for two or more series and omitted for one, where the title
  * already names what is plotted.
@@ -69,35 +85,81 @@ export function ChartFrame({ title, note, legend, summary, table, empty, childre
             </div>
           )}
 
-          {/* The wrapper carries .sr-only, not the table: table layout treats
-              width as a minimum and ignores the 1px, so a bare .sr-only table
-              lays out at full content width and widens the whole document. */}
-          {table && (
-            <div className="sr-only">
-            <table>
-              <caption>{title}</caption>
-              <thead>
-                <tr>
-                  {table.head.map((h) => (
-                    <th key={h}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {table.rows.map((row, i) => (
-                  <tr key={i}>
-                    {row.map((cell, j) => (
-                      <td key={j}>{cell}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            </div>
-          )}
+          {table && <DataTable title={title} table={table} />}
         </figure>
       )}
     </div>
+  );
+}
+
+const PAGE = 30;
+
+/** The chart's numbers, newest first, a page at a time. */
+function DataTable({ title, table }: { title: string; table: ChartTable }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="chart-data" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Show the numbers</summary>
+      {open && <Pages title={title} table={table} />}
+    </details>
+  );
+}
+
+function Pages({ title, table }: { title: string; table: ChartTable }) {
+  const [page, setPage] = useState(0);
+  const rows = useMemo(() => {
+    const all = table.rows();
+    return all.some((row) => row.day !== undefined) ? all.reverse() : all;
+  }, [table]);
+  const pages = Math.max(1, Math.ceil(rows.length / PAGE));
+  const at = Math.min(page, pages - 1);
+
+  return (
+    <>
+      <div className="log-table-wrap">
+        <table className="log preview">
+          <caption className="sr-only">{title}</caption>
+          <thead>
+            <tr>
+              {table.head.map((h) => (
+                <th key={h}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.slice(at * PAGE, (at + 1) * PAGE).map(({ cells, day }, i) => (
+              <tr key={day ?? i}>
+                {cells.map((cell, j) => (
+                  <td key={j}>
+                    {j === 0 && day !== undefined && table.onOpenDay ? (
+                      <button className="mc-ub" aria-label={`Open ${cell}`} onClick={() => table.onOpenDay?.(day)}>
+                        {cell}
+                      </button>
+                    ) : (
+                      cell
+                    )}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {pages > 1 && (
+        <div className="chart-pages">
+          <button className="mc-mini" disabled={at === 0} onClick={() => setPage(at - 1)}>
+            Newer
+          </button>
+          <span role="status">
+            Page {at + 1} of {pages}
+          </span>
+          <button className="mc-mini" disabled={at === pages - 1} onClick={() => setPage(at + 1)}>
+            Older
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 

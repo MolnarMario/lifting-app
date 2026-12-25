@@ -1,16 +1,5 @@
 import { normalizeText, parseLabel, parseNumber } from "./label.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 /** The five numbers the pantry actually stores, in a fixed order for comparison. */
 function macros(text: string) {
@@ -309,13 +298,38 @@ check(
   true,
 );
 
+// --- energy split across lines -------------------------------------------------
+
+check("units win over the first bare number", macros("Energy\n840 kJ / 200 kcal\nFat 5 g")[0], 200);
+check("a number cut off from its unit", macros("Energy 840\nkJ / 200 kcal\nFat 5 g")[0], 200);
+check("each unit on its own line", macros("Valoare energetica\n840 kJ\n200 kcal\nGrasimi 5 g")[0], 200);
+check("units in the label, values after", macros("Energy (kJ/kcal) 840/200\nFat 5 g")[0], 200);
+check("the same with a portion column", macros("per 100 g per portion (30 g)\nEnergy (kJ/kcal) 840 200 252 60\nFat 5 g 1.5 g")[0], 200);
+check("a lone kJ in the label is not calories", macros("Energy (kJ) 840\nFat 5 g")[0], 200.76);
+check("the next row's number is not energy", parseLabel("Energy\nFat 5 g").found.kcal, false);
+
+// --- servings ------------------------------------------------------------------
+
+const noWeight = parseLabel("Nutrition Facts\nAmount per serving\nCalories 120\nProtein 3g");
+check("a serving with no weight is left unresolved", [noWeight.basis, noWeight.servingSize, noWeight.fields.kcal], ["serving", null, 120]);
+const sized = (text: string) => {
+  const { basis, servingSize, type, fields } = parseLabel(text);
+  return [basis, servingSize, type, fields.kcal];
+};
+check("us serving in cups and grams", sized("Serving size 2/3 cup (30g)\nAmount per serving\nCalories 120"), ["serving", 30, "solid", 400]);
+check("ro portion header", sized("Valori nutritionale per portie (30 g)\nValoare energetica 120 kcal"), ["serving", 30, "solid", 400]);
+check("weight ahead of the word", sized("Typical values per 30 g serving\nEnergy 120 kcal"), ["serving", 30, "solid", 400]);
+check("a drink by the serving", sized("Serving size 250 ml\nAmount per serving\nCalories 100"), ["serving", 250, "liquid", 40]);
+check("a label with both columns stays per 100", sized("per 100 g   per portie (30 g)\nValoare energetica 400 kcal 120 kcal"), ["per100", null, "solid", 400]);
+
+// --- a real 100 g ----------------------------------------------------------------
+
+check("sugar really is 100 g of carbs", macros("Typical values per 100 g\nEnergy 1700 kJ / 400 kcal\nCarbohydrates 100g\nProtein 0 g"), [400, 0, 100, 0, 0]);
+check("and that 100 g does not declare the basis", sized("Amount per serving\nCalories 400\nCarbohydrates 100g")[0], "serving");
+check("a basis restated on a row is still dropped", macros("Proteine per 100 g 12 g")[1], 12);
+
 // --- nothing to read ---------------------------------------------------------
 
 check("empty input yields zeroes", macros(""), [0, 0, 0, 0, 0]);
 check("empty input finds nothing", parseLabel("").found.kcal, false);
 check("garbage does not throw", macros("qwerty asdf 12345"), [0, 0, 0, 0, 0]);
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without pulling
-// node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} label test failure(s)`);

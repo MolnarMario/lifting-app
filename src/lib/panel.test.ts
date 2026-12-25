@@ -1,18 +1,7 @@
 import { findPanel, scalePanel } from "./panel.ts";
 import type { WordBox } from "./panel.ts";
 import { panelTerm } from "./label.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 /** Places a word on a row, in the shape tesseract reports bounding boxes. */
 function word(text: string, x: number, y: number, w = text.length * 10, h = 20): WordBox {
@@ -129,8 +118,3 @@ check(
   scalePanel({ x: 10, y: 20, width: 30, height: 40 }, { width: 0, height: 0 }, { width: 100, height: 100 }),
   { x: 10, y: 20, width: 30, height: 40 },
 );
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without pulling
-// node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} panel test failure(s)`);

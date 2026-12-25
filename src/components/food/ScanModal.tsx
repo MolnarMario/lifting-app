@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Barcode, Camera, ScanLine, X } from "lucide-react";
-import { useEscape } from "../../hooks/useEscape";
+import { Modal } from "../Modal";
+import { SwitchRow } from "../SwitchRow";
+import { useLocalStorage } from "../../hooks/useLocalStorage";
 import {
   FOOD_CATEGORIES,
   baseUnitFor,
@@ -10,10 +12,12 @@ import {
   unitLabel,
 } from "../../lib/food";
 import type { Food, FoodCategory, FoodType, QtyUnit } from "../../lib/food";
-import { MACRO_KEYS, parseLabel } from "../../lib/label";
+import { MACRO_KEYS, emptyMacros, parseLabel, per100 } from "../../lib/label";
 import type { MacroKey } from "../../lib/label";
-import { displayToSource, recognizeLabel, warmUpOcr } from "../../lib/ocr";
-import type { CropRect, OcrProgress } from "../../lib/ocr";
+import { displayToSource } from "../../lib/imaging";
+import type { CropRect } from "../../lib/imaging";
+import { recognizeLabel, warmUpOcr } from "../../lib/ocr";
+import type { OcrProgress } from "../../lib/ocr";
 import { macroDrafts, scanBarcode } from "../../lib/barcode";
 import { decimalInput, formatDateLong, todayKey } from "../../lib/format";
 
@@ -28,7 +32,7 @@ interface Props {
 type Stage = "capture" | "barcode" | "framing" | "working" | "review";
 
 /** Where the numbers in the review form came from, so the user can judge them. */
-type Source = "barcode" | "label";
+type Source = "barcode" | "label" | "manual";
 
 const MACRO_FIELDS: { key: MacroKey; label: string; unit: string }[] = [
   { key: "kcal", label: "Calories", unit: "kcal" },
@@ -57,6 +61,13 @@ function describe({ status, phase }: OcrProgress): string {
   return "Preparing";
 }
 
+interface Drag {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
 interface Selection {
   left: number;
   top: number;
@@ -80,28 +91,33 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
   /** What the engine actually read. The only way to tell a bad photo from a bad parse. */
   const [rawText, setRawText] = useState("");
 
+  /** The numbers are per serving and nobody knows how big one is. Blocks saving. */
+  const [unresolved, setUnresolved] = useState(false);
+  const [servingSize, setServingSize] = useState("");
+  const [lookUp, setLookUp] = useLocalStorage<boolean>("ironlog.scan.lookup", true);
+
   const [qty, setQty] = useState("");
   const [qtyUnit, setQtyUnit] = useState<QtyUnit>("g");
   const [logToday, setLogToday] = useState(true);
 
   const imageRef = useRef<HTMLImageElement>(null);
-  const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  /** The pointer drawing the box right now, and the box it is replacing. */
+  const drawing = useRef<{ pointer: number; before: Drag | null } | null>(null);
 
   /**
-   * A barcode lookup waits on the network and a scan waits on the engine, so
-   * either can finish after the user has closed the modal or moved to another
-   * photo. Results are only applied while their token is still the current one.
+   * The lookup or scan in progress. Either can outlast the photo it was for, so
+   * starting another, or closing, aborts it, and no aborted run touches the form.
    */
-  const runRef = useRef(0);
+  const run = useRef<AbortController | null>(null);
 
-  useEscape(onClose);
+  function startRun(): AbortSignal {
+    run.current?.abort();
+    run.current = new AbortController();
+    return run.current.signal;
+  }
 
-  useEffect(() => {
-    return () => {
-      // -1 never matches an issued token, so anything still in flight is dropped.
-      runRef.current = -1;
-    };
-  }, []);
+  useEffect(() => () => run.current?.abort(), []);
 
   // The engine is ~6 MB on the first scan. Fetching it while the user is still
   // taking the photo hides most of that wait.
@@ -117,23 +133,51 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
     };
   }, [photo]);
 
+  /** Everything known about a product goes when its photo does, or two products end up in one entry. */
+  function clearProduct() {
+    setName("");
+    setCat("Other");
+    setType("solid");
+    setDraft(EMPTY_DRAFT);
+    setNotes([]);
+    setRawText("");
+    setUnresolved(false);
+    setServingSize("");
+    setQty("");
+    setQtyUnit("g");
+    setError("");
+  }
+
   function pick(file: File) {
+    clearProduct();
     setPhoto({ file, url: URL.createObjectURL(file) });
     setDrag(null);
-    setError("");
 
+    const signal = startRun();
+    if (!lookUp) {
+      setStage("framing");
+      return;
+    }
     // A barcode is exact and names the product too, so it is always worth the
     // second it costs — and with ZXing behind the platform detector, every
     // browser gets the attempt. Everything about it stays best-effort: no
     // barcode in frame, not in the database, offline — all fall through to
-    // reading the label, which needs no network at all.
+    // reading the label.
     setStage("barcode");
-    void tryBarcode(file, ++runRef.current);
+    void tryBarcode(file, signal);
   }
 
-  async function tryBarcode(file: File, token: number) {
-    const product = await scanBarcode(file).catch(() => null);
-    if (runRef.current !== token) return;
+  /** No photo, or no luck with one. Numbers already read are kept to be corrected. */
+  function enterByHand() {
+    startRun();
+    setError("");
+    setSource("manual");
+    setStage("review");
+  }
+
+  async function tryBarcode(file: File, signal: AbortSignal) {
+    const product = await scanBarcode(file, signal).catch(() => null);
+    if (signal.aborted) return;
 
     if (product === null) {
       setStage("framing");
@@ -191,7 +235,7 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
   async function scan(crop: CropRect | null) {
     if (photo === null) return;
 
-    const token = ++runRef.current;
+    const signal = startRun();
     setStage("working");
     setProgress({ status: "", progress: 0, phase: "locating" });
     setError("");
@@ -199,11 +243,12 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
     try {
       const result = await recognizeLabel(photo.file, {
         crop,
+        signal,
         onProgress: (next) => {
-          if (runRef.current === token) setProgress(next);
+          if (!signal.aborted) setProgress(next);
         },
       });
-      if (runRef.current !== token) return;
+      if (signal.aborted) return;
 
       const parse = parseLabel(result.text);
 
@@ -226,22 +271,50 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
           : []),
       ]);
 
+      setUnresolved(parse.basis === "serving" && parse.servingSize === null);
+      setServingSize("");
       setQtyUnit(baseUnitFor(parse.type));
       setRawText(parse.rawText);
       setSource("label");
       setStage("review");
     } catch (cause) {
-      if (runRef.current !== token) return;
+      if (signal.aborted) return;
+      const reason = cause instanceof Error && cause.message !== "" ? ` (${cause.message})` : "";
       setError(
-        cause instanceof Error && cause.message !== ""
-          ? cause.message
-          : "The label could not be read. Try again with more light.",
+        navigator.onLine
+          ? `The label could not be read${reason}. Try again with more light, or enter the numbers yourself.`
+          : "There is no connection, and the scanner has to be downloaded before it works offline. Enter the numbers yourself, or try again once connected.",
       );
       setStage("framing");
     }
   }
 
+  /** Turns the per-serving numbers in the form into per-100 ones. */
+  function convertServing() {
+    const size = Number(servingSize);
+    if (servingSize.trim() === "" || !Number.isFinite(size) || size <= 0) {
+      setError("Enter how much one serving weighs.");
+      return;
+    }
+    const values = emptyMacros();
+    for (const key of MACRO_KEYS) values[key] = Number(draft[key]) || 0;
+    const scaled = per100(values, size);
+    setDraft((prev) => {
+      const next = { ...prev };
+      for (const key of MACRO_KEYS) if (prev[key] !== "") next[key] = String(scaled[key]);
+      return next;
+    });
+    setUnresolved(false);
+    setNotes((prev) => [`Converted from a ${servingSize} ${baseUnitFor(type)} serving.`, ...prev.filter((n) => !n.includes("per serving"))]);
+    setError("");
+  }
+
   function save() {
+    if (unresolved) {
+      setError("These numbers are per serving. Say how much a serving is, or enter the per-100 values, before saving.");
+      return;
+    }
+
     const result = buildFood({ name, cat, type, ...draft }, pantry);
     if (!result.ok) {
       setError(result.error);
@@ -259,13 +332,8 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
   }
 
   return (
-    <div
-      className="day-modal-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div className="day-modal scan-modal" role="dialog" aria-modal="true" aria-label="Scan a label">
+    <Modal label="Scan a label" onClose={onClose}>
+      <div className="day-modal scan-modal">
         <div className="day-modal-head">
           <div className="day-modal-title">Scan a label</div>
           <button className="day-modal-x" onClick={onClose} aria-label="Close">
@@ -278,8 +346,8 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
             <>
               <p className="modal-note">
                 Photograph the nutrition table — the panel with kcal, grăsimi, glucide and
-                proteine. Romanian and English labels both work. Or photograph the barcode,
-                which is quicker still.
+                proteine. Romanian and English labels both work.
+                {lookUp && " Or photograph the barcode, which is quicker still."}
               </p>
               <label className="scan-drop">
                 <Camera aria-hidden="true" />
@@ -295,6 +363,21 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                   }}
                 />
               </label>
+
+              <SwitchRow
+                title="Look up barcodes online"
+                description={
+                  lookUp
+                    ? "A barcode in the photo is looked up on openfoodfacts.org, which receives its number. Photos stay on this device."
+                    : "Off: barcodes are ignored and only the label is read, on this device."
+                }
+                checked={lookUp}
+                onChange={setLookUp}
+              />
+
+              <button className="mc-ub scan-manual" onClick={() => { clearProduct(); setPhoto(null); enterByHand(); }}>
+                Enter the numbers yourself
+              </button>
             </>
           )}
 
@@ -323,15 +406,26 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                 className="scan-frame"
                 onPointerDown={(event) => {
                   const point = pointIn(event);
+                  if (drawing.current !== null) return;
                   event.currentTarget.setPointerCapture(event.pointerId);
+                  drawing.current = { pointer: event.pointerId, before: drag };
                   setDrag({ x0: point.x, y0: point.y, x1: point.x, y1: point.y });
                 }}
                 onPointerMove={(event) => {
-                  if (drag === null) return;
+                  if (drawing.current?.pointer !== event.pointerId) return;
                   const point = pointIn(event);
                   setDrag((prev) => (prev === null ? prev : { ...prev, x1: point.x, y1: point.y }));
                 }}
-                onPointerUp={(event) => event.currentTarget.releasePointerCapture(event.pointerId)}
+                onPointerUp={(event) => {
+                  if (drawing.current?.pointer === event.pointerId) drawing.current = null;
+                }}
+                onPointerCancel={(event) => {
+                  // The browser took the gesture over, to scroll say. The box
+                  // half-drawn by it is not one the user meant.
+                  if (drawing.current?.pointer !== event.pointerId) return;
+                  setDrag(drawing.current.before);
+                  drawing.current = null;
+                }}
               >
                 <img ref={imageRef} src={photo.url} alt="The label you photographed" />
                 {selection !== null && selection.width > 4 && (
@@ -347,7 +441,14 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                 )}
               </div>
 
-              {error !== "" && <p className="hint">{error}</p>}
+              {error !== "" && (
+                <p className="hint" role="alert">
+                  {error}{" "}
+                  <button className="mc-ub" onClick={enterByHand}>
+                    Enter them yourself
+                  </button>
+                </p>
+              )}
 
               <div className="scan-actions">
                 <button className="mc-mini" onClick={() => setStage("capture")}>
@@ -376,8 +477,8 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                 />
               </div>
               <p className="modal-note">
-                The first scan downloads the engine and both languages. After that it works
-                with no connection.
+                The first scan downloads the reader and both languages, several megabytes in all.
+                Browsers usually keep them, so later scans often work offline.
               </p>
             </div>
           )}
@@ -385,12 +486,16 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
           {stage === "review" && (
             <>
               <p className="modal-note">
-                {source === "barcode"
+                {source === "manual"
+                  ? `Enter the numbers from the label, per 100 ${type === "liquid" ? "ml" : "g"}.`
+                  : unresolved
+                  ? "Read off the label, per serving. Check them, then say how big a serving is."
+                  : source === "barcode"
                   ? `From Open Food Facts, per 100 ${type === "liquid" ? "ml" : "g"}. Worth a glance against the pack — the database is crowd-sourced.`
                   : `Read off the label, per 100 ${type === "liquid" ? "ml" : "g"}. Check them, then name it.`}
               </p>
 
-              <div className="scan-src">
+              {source !== "manual" && <div className="scan-src">
                 {source === "barcode" ? (
                   <>
                     <Barcode aria-hidden="true" />
@@ -402,7 +507,7 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                     Label photo
                   </>
                 )}
-              </div>
+              </div>}
 
               {notes.length > 0 && (
                 <ul className="scan-notes">
@@ -418,6 +523,7 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                   <input
                     className="text-input"
                     value={name}
+                    data-autofocus
                     autoFocus
                     placeholder="What is it?"
                     onChange={(event) => setName(event.target.value)}
@@ -470,7 +576,7 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                         inputMode="decimal"
                         placeholder="0"
                         value={draft[key]}
-                        aria-label={`${label} per 100`}
+                        aria-label={`${label} per ${unresolved ? "serving" : "100"}`}
                         onChange={(event) => {
                           const next = decimalInput(event.target.value);
                           if (next !== null) setDraft((prev) => ({ ...prev, [key]: next }));
@@ -481,6 +587,39 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                   </div>
                 ))}
               </div>
+
+              {unresolved && (
+                <div className="scan-serving">
+                  <span className="scan-log-label">One serving is</span>
+                  <div className="mc-numwrap">
+                    <input
+                      className="text-input"
+                      inputMode="decimal"
+                      placeholder="30"
+                      value={servingSize}
+                      aria-label={`Serving size in ${baseUnitFor(type)}`}
+                      onChange={(event) => {
+                        const next = decimalInput(event.target.value);
+                        if (next !== null) setServingSize(next);
+                      }}
+                    />
+                    <span className="unit">{baseUnitFor(type)}</span>
+                  </div>
+                  <button className="mc-mini" onClick={convertServing}>
+                    Convert to per 100
+                  </button>
+                  <button
+                    className="mc-mini"
+                    onClick={() => {
+                      setUnresolved(false);
+                      setNotes((prev) => prev.filter((n) => !n.includes("per serving")));
+                      setError("");
+                    }}
+                  >
+                    The numbers above are per 100
+                  </button>
+                </div>
+              )}
 
               <div className="scan-log">
                 <button
@@ -522,7 +661,11 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
                 </div>
               </div>
 
-              {error !== "" && <p className="hint">{error}</p>}
+              {error !== "" && (
+                <p className="hint" role="alert">
+                  {error}
+                </p>
+              )}
 
               {source === "label" && rawText.trim() !== "" && (
                 <details className="scan-raw">
@@ -541,7 +684,7 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
 
         {stage === "review" && (
           <div className="day-modal-foot">
-            <button className="btn" onClick={() => setStage("framing")}>
+            <button className="btn" onClick={() => setStage(photo === null ? "capture" : "framing")}>
               Back
             </button>
             <button className="btn btn-primary" onClick={save}>
@@ -550,6 +693,6 @@ export function ScanModal({ pantry, date, onSave, onClose }: Props) {
           </div>
         )}
       </div>
-    </div>
+    </Modal>
   );
 }

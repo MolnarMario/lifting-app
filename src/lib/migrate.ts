@@ -1,30 +1,47 @@
 import { DEFAULT_EXERCISES } from "../data/exercises.ts";
 import { DEFAULT_FOODS } from "../data/foods.ts";
 import { emptyReadiness, READINESS_KEYS } from "./types.ts";
-import type { DayLog, Exercise, IntensityType, SetEntry, Stance, Unit } from "./types.ts";
-import type { Food, FoodDay, FoodEntry, FoodState, QtyUnit } from "./food.ts";
+import type { DayLog, Exercise, IntensityType, Maxes, SetEntry, Stance, Unit } from "./types.ts";
+import type { Food, FoodDay, FoodEntry, FoodGoals, QtyUnit } from "./food.ts";
 import { emptyGoals } from "./food.ts";
-import { roundKg, slugify, toKg, uid } from "./format.ts";
+import { roundKg, slugify, toKg } from "./format.ts";
+import { finite, isObject, normalizeExercises, normalizeIds, withStableIds } from "./normalize.ts";
+import type { RecordStore } from "./records.ts";
+import { describeChange } from "./describe.ts";
 
 /**
- * One-time import of data written by the original single-file build.
+ * Brings in data saved by earlier versions, all of it from localStorage:
  *
- * The two builds store different shapes under partly the same keys. This maps
- * the old onto the new and writes the result once, guarded by a marker so it can
- * never run twice and double-import a day.
+ *   - The previous release of this app, which kept each kind of data under one
+ *     key. Copied over automatically, since its shapes are today's shapes.
+ *   - The original single-file build, whose shapes differ. Converted when the
+ *     user asks for it.
  *
- * Three of the keys (ironlog.days, ironlog.custom, ironlog.maxes) are shared, so
- * importing overwrites them. Their raw contents are copied to BACKUP first, under
- * a name outside the "ironlog." prefix so that "Clear saved data" in the error
- * screen leaves it alone. The old food journal lives under its own key and is
- * never touched.
+ * Neither writes to localStorage. The old keys stay exactly as they were
+ * found, so putting an import off, retrying it, or running out of space half
+ * way costs nothing.
  */
 
-const MARKER = "ironlog.migrated.v1";
-export const BACKUP = "ironlog-legacy-backup.v1";
+/** Set by the previous release once it had imported the original build's data. */
+const OLD_MARKER = "ironlog.migrated.v1";
+/** What the previous release copied aside before that import. */
+const OLD_BACKUP = "ironlog-legacy-backup.v1";
 
-/** The keys an import overwrites, and so the ones the backup has to hold. */
-const OVERWRITTEN = ["ironlog.days", "ironlog.custom", "ironlog.maxes"] as const;
+export const ORIGINAL_KEYS = [
+  "ironlog.days",
+  "ironlog.food.v1",
+  "ironlog.custom",
+  "ironlog.removed",
+  "ironlog.maxes",
+  "ironlog.overrides",
+  "macroJournal.v1",
+  OLD_MARKER,
+  OLD_BACKUP,
+] as const;
+
+/** Store facts: what has been copied, and whether the original build's data came across. */
+const COPIED = "copied";
+const IMPORTED = "legacy-import";
 
 /** Legacy shapes, as they actually appear in storage. */
 interface LegacyEntry {
@@ -53,13 +70,6 @@ interface LegacyDay {
   start?: string;
   end?: string;
   manualDuration?: string | number;
-}
-
-interface LegacyMaxes {
-  squat?: number | null;
-  bench?: number | null;
-  deadlift?: number | null;
-  unit?: string;
 }
 
 /** What the old build kept per day beside the food itself. Bodyweight is in kg. */
@@ -97,14 +107,18 @@ export interface MigrationReport {
   sets: number;
   /** Exercise names with no match in the library, added as custom exercises so their sets survive. */
   createdExercises: string[];
-  /** Sets with no rep count, which cannot be represented and were left in the backup. */
-  skippedSets: number;
+  /** Sets with no rep count, which cannot be represented. */
+  skippedNoReps: number;
+  /** Sets that never recorded which exercise they were. */
+  skippedUnnamed: number;
   customExercises: number;
   foodDays: number;
   foodEntries: number;
   maxes: boolean;
-  /** Things the new build has nowhere to put. They stay in the backup or the old food key. */
+  /** Things the new build has nowhere to put. They stay in the old keys. */
   leftBehind: string[];
+  /** Where the old data disagreed with something already here, which was kept. */
+  conflicts: string[];
 }
 
 function emptyReport(): MigrationReport {
@@ -113,42 +127,41 @@ function emptyReport(): MigrationReport {
     days: 0,
     sets: 0,
     createdExercises: [],
-    skippedSets: 0,
+    skippedNoReps: 0,
+    skippedUnnamed: 0,
     customExercises: 0,
     foodDays: 0,
     foodEntries: 0,
     maxes: false,
     leftBehind: [],
+    conflicts: [],
   };
 }
 
-/** Storage can refuse even a read (blocked cookies, some private modes). */
-function readRaw(key: string): string | null {
+/** The raw text under a localStorage key. Reading works even when writing does not. */
+export type ReadRaw = (key: string) => string | null;
+
+export const readLocal: ReadRaw = (key) => {
   try {
     return window.localStorage.getItem(key);
   } catch {
+    // Blocked cookies and some private modes refuse even this.
     return null;
   }
-}
+};
 
-function read<T>(key: string): T | null {
-  const raw = readRaw(key);
+const DAMAGED = Symbol("damaged");
+
+function parse(raw: string | null): unknown {
   if (raw === null) return null;
   try {
-    return JSON.parse(raw) as T;
+    return JSON.parse(raw);
   } catch {
-    return null;
+    return DAMAGED;
   }
 }
 
-function write(key: string, value: unknown) {
-  window.localStorage.setItem(key, JSON.stringify(value));
-}
-
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isDateKey = (key: string) => /^\d{4,}-\d{2}-\d{2}$/.test(key);
 
 function asUnit(raw: unknown): Unit {
   return raw === "lb" ? "lb" : "kg";
@@ -165,8 +178,10 @@ function isLegacyDay(day: unknown): day is LegacyDay {
   return isObject(day) && Array.isArray(day.entries) && !Array.isArray(day.sets);
 }
 
-function hasLegacyDays(days: unknown): boolean {
-  return isObject(days) && Object.values(days).some(isLegacyDay);
+/** The old build capitalised these; anything else a hand edit or a later copy left is folded the same way. */
+function asStance(raw: unknown): Stance | undefined {
+  const text = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return text === "sumo" || text === "conventional" ? text : undefined;
 }
 
 /**
@@ -180,40 +195,39 @@ function buildNameIndex(customs: Exercise[]): Map<string, string> {
   return index;
 }
 
-/** A custom-exercise id no other exercise is using. */
+/** A custom-exercise id no other exercise is using. The same input always gives the same id. */
 function freeId(name: string, taken: Set<string>): string {
-  const slug = slugify(name);
-  let id = "cx-" + (slug === "" ? uid() : slug);
-  while (taken.has(id)) id = `cx-${slug}-${uid().slice(0, 4)}`;
+  const base = "cx-" + (slugify(name) || "exercise");
+  let id = base;
+  for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
   taken.add(id);
   return id;
 }
 
 interface DayContext {
   names: Map<string, string>;
-  customs: Exercise[];
+  /** Exercises this import adds. */
+  added: Exercise[];
   taken: Set<string>;
-  created: string[];
   report: MigrationReport;
 }
 
 /**
- * An exercise name nothing in the library matches. Dropping its sets would lose
- * them for good, since the day they sit in is about to be overwritten, so the
- * name becomes a custom exercise instead.
+ * An exercise name nothing in the library matches becomes a custom exercise, so
+ * its sets still have something to belong to.
  */
 function resolveExercise(name: string, entry: LegacyEntry, ctx: DayContext): string {
   const known = ctx.names.get(name.toLowerCase());
   if (known) return known;
 
   const id = freeId(name, ctx.taken);
-  ctx.customs.push({ id, name, group: "Other", isCustom: true, ...(entry.timed === true ? { timed: true } : {}) });
+  ctx.added.push({ id, name, group: "Other", isCustom: true, ...(entry.timed === true ? { timed: true } : {}) });
   ctx.names.set(name.toLowerCase(), id);
-  ctx.created.push(name);
+  ctx.report.createdExercises.push(name);
   return id;
 }
 
-function migrateDay(legacy: LegacyDay, ctx: DayContext): DayLog {
+function migrateDay(date: string, legacy: LegacyDay, ctx: DayContext): DayLog {
   const readiness = emptyReadiness();
   for (const key of READINESS_KEYS) {
     const v = legacy.readiness?.[key];
@@ -221,27 +235,28 @@ function migrateDay(legacy: LegacyDay, ctx: DayContext): DayLog {
   }
 
   const sets: SetEntry[] = [];
-  for (const e of legacy.entries ?? []) {
+  for (const [i, e] of (legacy.entries ?? []).entries()) {
     if (!isObject(e)) continue;
     const name = typeof e.exerciseName === "string" ? e.exerciseName.trim() : "";
     if (name === "") {
-      ctx.report.skippedSets++;
+      ctx.report.skippedUnnamed++;
       continue;
     }
 
     // The old form saved an empty weight box as null; that is bodyweight work.
     const weight = finite(e.weight) ? e.weight : 0;
     if (!finite(e.reps) || e.reps <= 0) {
-      ctx.report.skippedSets++;
+      ctx.report.skippedNoReps++;
       continue;
     }
 
-    const stance: Stance | undefined =
-      e.stance === "sumo" ? "sumo" : e.stance === "conventional" ? "conventional" : undefined;
+    const stance = asStance(e.stance);
 
     sets.push({
-      id: typeof e.id === "string" ? e.id : uid(),
-      groupId: typeof e.groupId === "string" ? e.groupId : uid(),
+      // Made-up ids are derived, not random: a retried import has to recognise
+      // the sets it already brought in.
+      id: typeof e.id === "string" ? e.id : `legacy-${date}-${i}`,
+      groupId: typeof e.groupId === "string" ? e.groupId : `legacy-${date}-g${i}`,
       exerciseId: resolveExercise(name, e, ctx),
       // Legacy weights were stored in whatever unit the set was logged in.
       weight: roundKg(toKg(weight, asUnit(e.unit))),
@@ -252,12 +267,15 @@ function migrateDay(legacy: LegacyDay, ctx: DayContext): DayLog {
       ...(e.beltless === true ? { beltless: true } : {}),
       ...(e.straps === true ? { straps: true } : {}),
       ...(typeof e.kneeGear === "string" ? { kneeGear: e.kneeGear } : {}),
+      // Set per set, so a lift the user had marked as timed keeps its seconds
+      // even where the library counts reps.
+      ...(typeof e.timed === "boolean" ? { measure: e.timed ? "seconds" : "reps" } : {}),
     });
   }
 
   const manual = Number(legacy.manualDuration);
   return {
-    sets,
+    sets: withStableIds(sets),
     readinessOn: legacy.readinessOn === true,
     readiness,
     notesOn: legacy.notesOn === true,
@@ -273,7 +291,7 @@ function migrateDay(legacy: LegacyDay, ctx: DayContext): DayLog {
  * A logged portion. The old build kept the typed unit only when it was oz or
  * fl oz, under `qu`; anything else was entered in g or ml.
  */
-function migrateFoodEntry(raw: unknown): FoodEntry | null {
+function migrateFoodEntry(date: string, raw: unknown, i: number): FoodEntry | null {
   if (!isObject(raw) || !finite(raw.qty)) return null;
   const type = raw.type === "liquid" ? "liquid" : "solid";
   const typed = raw.qu ?? raw.unit;
@@ -282,7 +300,7 @@ function migrateFoodEntry(raw: unknown): FoodEntry | null {
   const macro = (v: unknown) => (finite(v) ? v : 0);
 
   return {
-    id: typeof raw.id === "string" ? raw.id : uid(),
+    id: typeof raw.id === "string" ? raw.id : `legacy-${date}-${i}`,
     foodId: typeof raw.foodId === "string" ? raw.foodId : "",
     name: typeof raw.name === "string" ? raw.name : "Food",
     type,
@@ -296,10 +314,17 @@ function migrateFoodEntry(raw: unknown): FoodEntry | null {
   };
 }
 
-function migrateFood(legacy: LegacyFood, report: MigrationReport): FoodState {
+interface FoodPlan {
+  foods: Food[];
+  days: Record<string, FoodDay>;
+  goal: FoodGoals;
+  removedFoods: string[];
+}
+
+function migrateFood(legacy: LegacyFood, report: MigrationReport): FoodPlan {
   const byDay = isObject(legacy.extra?.byDay) ? legacy.extra.byDay : {};
   const rawDays = isObject(legacy.days) ? legacy.days : {};
-  const keys = [...new Set([...Object.keys(rawDays), ...Object.keys(byDay)])].sort();
+  const keys = [...new Set([...Object.keys(rawDays), ...Object.keys(byDay)])].filter(isDateKey).sort();
 
   let bodyFat = 0;
   const days: Record<string, FoodDay> = {};
@@ -309,7 +334,9 @@ function migrateFood(legacy: LegacyFood, report: MigrationReport): FoodState {
     const rawEntries = Array.isArray(value) ? value : Array.isArray(dayObject?.entries) ? dayObject.entries : [];
     const extra: LegacyByDay = isObject(byDay[key]) ? byDay[key] : {};
 
-    const entries = rawEntries.map(migrateFoodEntry).filter((e): e is FoodEntry => e !== null);
+    const entries = withStableIds(
+      rawEntries.map((e, i) => migrateFoodEntry(key, e, i)).filter((e): e is FoodEntry => e !== null),
+    );
     const water = finite(extra.water) ? extra.water : finite(dayObject?.water) ? dayObject.water : 0;
     const cans = finite(extra.monster) ? extra.monster : finite(dayObject?.monster) ? dayObject.monster : 0;
     const bw = finite(extra.bw) && extra.bw > 0 ? extra.bw : finite(dayObject?.bw) ? dayObject.bw : null;
@@ -353,8 +380,9 @@ function migrateFood(legacy: LegacyFood, report: MigrationReport): FoodState {
       if (finite(override[macro]) && override[macro] >= 0) merged[macro] = override[macro];
     }
 
-    let customId = "cf-" + (slugify(merged.name) || uid());
-    while (taken.has(customId)) customId = `cf-${slugify(merged.name)}-${uid().slice(0, 4)}`;
+    const base = "cf-" + (slugify(merged.name) || id);
+    let customId = base;
+    for (let n = 2; taken.has(customId); n++) customId = `${base}-${n}`;
     taken.add(customId);
 
     foods.push({ ...merged, id: customId });
@@ -381,133 +409,249 @@ function migrateFood(legacy: LegacyFood, report: MigrationReport): FoodState {
   return { foods, days, goal, removedFoods };
 }
 
-/** True when there is legacy data present and it has not been imported yet. */
-export function migrationAvailable(): boolean {
-  if (readRaw(MARKER) !== null) return false;
-  if (hasLegacyDays(read<unknown>("ironlog.days"))) return true;
-  if (readRaw("macroJournal.v1") !== null && readRaw("ironlog.food.v1") === null) return true;
-  const maxes = read<LegacyMaxes>("ironlog.maxes");
-  if (isObject(maxes) && typeof maxes.unit === "string") return true;
-  // Edits to built-in exercises are all some old installs have. The import
-  // cannot carry them, but it is how the user finds out they stayed behind.
-  const overrides = read<unknown>("ironlog.overrides");
-  return isObject(overrides) && Object.keys(overrides).length > 0;
+// --- the previous release ----------------------------------------------------
+
+interface SavedRecord {
+  id: string;
+  value: unknown;
 }
 
-/** Copies the keys about to be overwritten, once. A later import never replaces the first backup. */
-function backUp() {
-  if (readRaw(BACKUP) !== null) return;
-  const keys: Record<string, string> = {};
-  // The exercise overrides are not overwritten, but nothing reads them any more
-  // either, so they travel with the rest.
-  for (const key of [...OVERWRITTEN, "ironlog.overrides"]) {
-    const raw = readRaw(key);
-    if (raw !== null) keys[key] = raw;
-  }
-  write(BACKUP, { savedAt: new Date().toISOString(), keys });
-}
+const COPY_KEYS = ["ironlog.days", "ironlog.food.v1", "ironlog.custom", "ironlog.removed", "ironlog.maxes"] as const;
 
-export function runMigration(): MigrationReport {
-  const report = emptyReport();
-
-  if (readRaw(MARKER) !== null) {
-    report.reason = "already imported";
-    return report;
-  }
-
-  // Everything is worked out before anything is written, so a failure part-way
-  // through planning leaves storage exactly as it was.
-  const legacyCustom = read<unknown>("ironlog.custom");
-  const customs: Exercise[] = (Array.isArray(legacyCustom) ? legacyCustom : [])
-    .filter((c): c is Record<string, unknown> => isObject(c) && typeof c.name === "string")
-    .map((c) => ({
-      id: typeof c.id === "string" ? c.id : "cx-" + slugify(String(c.name)),
-      name: String(c.name),
-      group: typeof c.group === "string" ? c.group : "Other",
-      isCustom: true,
-      hasStance: c.hasStance === true,
-      belt: c.belt === true,
-      straps: c.straps === true,
-      kneeGear: c.kneeGear === true,
-      timed: c.timed === true,
-    }));
-  const customsBefore = customs.length;
-
-  const ctx: DayContext = {
-    names: buildNameIndex(customs),
-    customs,
-    taken: new Set([...DEFAULT_EXERCISES.map((e) => e.id), ...customs.map((e) => e.id)]),
-    created: [],
-    report,
+/** Splits the previous release's keys into records. Days and maxes in the original build's shape are left for the import. */
+function planCopy(read: ReadRaw): { records: SavedRecord[]; damaged: string[] } {
+  const records: SavedRecord[] = [];
+  const damaged: string[] = [];
+  const load = (key: string) => {
+    const value = parse(read(key));
+    if (value !== DAMAGED) return value;
+    damaged.push(key);
+    return null;
   };
 
-  // Days, one at a time by shape. A day logged in the new build while the
-  // import was put off already has `sets` and passes through untouched.
-  const legacyDays = read<unknown>("ironlog.days");
-  let days: Record<string, unknown> | null = null;
-  if (hasLegacyDays(legacyDays) && isObject(legacyDays)) {
-    days = {};
-    for (const [key, value] of Object.entries(legacyDays)) {
-      if (isLegacyDay(value)) {
-        const day = migrateDay(value, ctx);
-        days[key] = day;
-        report.days++;
-        report.sets += day.sets.length;
-      } else {
-        days[key] = value;
-      }
+  const days = load("ironlog.days");
+  for (const [date, day] of Object.entries(isObject(days) ? days : {})) {
+    if (isDateKey(date) && isObject(day) && !isLegacyDay(day)) records.push({ id: `workout/${date}`, value: day });
+  }
+
+  const food = load("ironlog.food.v1");
+  if (isObject(food)) {
+    for (const [date, day] of Object.entries(isObject(food.days) ? food.days : {})) {
+      if (isDateKey(date) && isObject(day)) records.push({ id: `food/${date}`, value: day });
+    }
+    if (isObject(food.goal)) records.push({ id: "doc/goals", value: food.goal });
+    if (Array.isArray(food.foods)) records.push({ id: "doc/foods", value: food.foods });
+    if (Array.isArray(food.removedFoods)) records.push({ id: "doc/removedFoods", value: food.removedFoods });
+  }
+
+  const custom = load("ironlog.custom");
+  if (Array.isArray(custom)) records.push({ id: "doc/exercises", value: custom });
+  const removed = load("ironlog.removed");
+  if (Array.isArray(removed)) records.push({ id: "doc/removedExercises", value: removed });
+  const maxes = load("ironlog.maxes");
+  // With a unit beside them these are the original build's, possibly in pounds.
+  if (isObject(maxes) && typeof maxes.unit !== "string") records.push({ id: "doc/maxes", value: maxes });
+
+  return { records, damaged };
+}
+
+/** FNV-1a. Only ever compared with itself, to notice that something changed. */
+function hash(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return `${text.length}:${(h >>> 0).toString(36)}`;
+}
+
+interface Copied {
+  /** What the old keys looked like when they were last copied. */
+  signature: string;
+  records: Record<string, string>;
+  damaged: string[];
+}
+
+/**
+ * Copies what the previous release saved. Runs on every start but only acts
+ * when the old keys changed since last time, which happens if a tab left open
+ * across an update kept writing to them. Only the days that tab touched are
+ * then looked at again. Returns the keys that could not be read.
+ */
+export function copyForward(store: RecordStore, read: ReadRaw = readLocal): { damaged: string[]; saved: Promise<boolean> } {
+  const signature = COPY_KEYS.map((key) => hash(read(key) ?? "")).join("|");
+  const before = store.getMeta(COPIED) as Copied | undefined;
+  if (before?.signature === signature) return { damaged: before.damaged, saved: Promise.resolve(true) };
+  if (before === undefined && COPY_KEYS.every((key) => read(key) === null)) {
+    return { damaged: [], saved: Promise.resolve(true) };
+  }
+
+  const { records, damaged } = planCopy(read);
+  const hashes = Object.fromEntries(records.map((r) => [r.id, hash(JSON.stringify(r.value))]));
+  const changed = records.filter((r) => before?.records[r.id] !== hashes[r.id]);
+  const meta: Copied = { signature, records: hashes, damaged };
+  return { damaged, saved: store.seed(changed, COPIED, meta) };
+}
+
+/**
+ * Puts back the old keys a backup carried, on a device that has none, so data
+ * from the original build that was never imported can still be. The note of what
+ * was copied goes first: without it the next start would copy those keys again.
+ */
+export async function restoreOriginals(
+  store: RecordStore,
+  originals: Record<string, string>,
+  meta: Record<string, unknown>,
+): Promise<void> {
+  if (store.getMeta(COPIED) !== undefined || ORIGINAL_KEYS.some((key) => readLocal(key) !== null)) return;
+  for (const key of [COPIED, IMPORTED]) if (meta[key] !== undefined) await store.writeMeta(key, meta[key]);
+  for (const key of ORIGINAL_KEYS) {
+    if (originals[key] !== undefined) window.localStorage.setItem(key, originals[key]);
+  }
+}
+
+// --- the original build ------------------------------------------------------
+
+/** Works out the whole import without writing anything. */
+function planImport(store: RecordStore, read: ReadRaw): { records: SavedRecord[]; report: MigrationReport } {
+  const report = emptyReport();
+  const records: SavedRecord[] = [];
+  // The previous release's import already handled everything but, sometimes, the food.
+  const foodOnly = read(OLD_MARKER) !== null;
+
+  if (!foodOnly) {
+    const rawCustom = parse(read("ironlog.custom"));
+    const legacyCustoms = normalizeExercises(
+      (Array.isArray(rawCustom) ? rawCustom : [])
+        .filter((c): c is Record<string, unknown> => isObject(c) && typeof c.name === "string")
+        .map((c) => ({ ...c, id: typeof c.id === "string" ? c.id : "cx-" + slugify(String(c.name)) })),
+    );
+    const known = [...legacyCustoms, ...store.view("doc").exercises];
+    const ctx: DayContext = {
+      names: buildNameIndex(known),
+      added: [],
+      taken: new Set([...DEFAULT_EXERCISES, ...known].map((e) => e.id)),
+      report,
+    };
+
+    const days = parse(read("ironlog.days"));
+    for (const [date, value] of Object.entries(isObject(days) ? days : {})) {
+      if (!isDateKey(date) || !isLegacyDay(value)) continue;
+      const day = migrateDay(date, value, ctx);
+      records.push({ id: `workout/${date}`, value: day });
+      report.days++;
+      report.sets += day.sets.length;
+    }
+
+    const exercises = [...legacyCustoms, ...ctx.added];
+    if (exercises.length > 0) records.push({ id: "doc/exercises", value: exercises });
+    report.customExercises = legacyCustoms.length;
+    report.createdExercises.sort();
+
+    const removed = normalizeIds(parse(read("ironlog.removed")));
+    if (removed.length > 0) records.push({ id: "doc/removedExercises", value: removed });
+
+    // Maxes were stored in the display unit, with the unit alongside.
+    const maxes = legacyMaxes(read);
+    if (maxes !== null) {
+      records.push({ id: "doc/maxes", value: maxes });
+      report.maxes = true;
+    }
+
+    const edited = overrideCount(read);
+    if (edited > 0) {
+      report.leftBehind.push(`edits to ${edited} built-in ${edited === 1 ? "exercise" : "exercises"}`);
     }
   }
 
-  // Maxes were stored in the display unit, with the unit alongside.
-  const legacyMaxes = read<LegacyMaxes>("ironlog.maxes");
-  let maxes: Record<string, number | null> | null = null;
-  if (isObject(legacyMaxes) && typeof legacyMaxes.unit === "string") {
-    const u = asUnit(legacyMaxes.unit);
-    const conv = (v: unknown) => (finite(v) && v > 0 ? roundKg(toKg(v, u)) : null);
-    maxes = { squat: conv(legacyMaxes.squat), bench: conv(legacyMaxes.bench), deadlift: conv(legacyMaxes.deadlift) };
-    report.maxes = true;
+  const food = legacyFood(read);
+  if (food !== null) {
+    const plan = migrateFood(food, report);
+    for (const [date, day] of Object.entries(plan.days)) records.push({ id: `food/${date}`, value: day });
+    records.push({ id: "doc/goals", value: plan.goal });
+    if (plan.foods.length > 0) records.push({ id: "doc/foods", value: plan.foods });
+    if (plan.removedFoods.length > 0) records.push({ id: "doc/removedFoods", value: plan.removedFoods });
   }
 
-  const legacyFood = read<LegacyFood>("macroJournal.v1");
-  const food = isObject(legacyFood) && readRaw("ironlog.food.v1") === null ? migrateFood(legacyFood, report) : null;
+  return { records, report };
+}
 
-  const overrides = read<unknown>("ironlog.overrides");
-  if (isObject(overrides) && Object.keys(overrides).length > 0) {
-    const n = Object.keys(overrides).length;
-    report.leftBehind.push(`edits to ${n} built-in ${n === 1 ? "exercise" : "exercises"}`);
-  }
+function legacyMaxes(read: ReadRaw): Maxes | null {
+  const raw = parse(read("ironlog.maxes"));
+  if (!isObject(raw) || typeof raw.unit !== "string") return null;
+  const unit = asUnit(raw.unit);
+  const kg = (v: unknown) => (finite(v) && v > 0 ? roundKg(toKg(v, unit)) : null);
+  const maxes = { squat: kg(raw.squat), bench: kg(raw.bench), deadlift: kg(raw.deadlift) };
+  return Object.values(maxes).some((v) => v !== null) ? maxes : null;
+}
 
-  const writes: [string, unknown][] = [];
-  if (customs.length > 0) writes.push(["ironlog.custom", customs]);
-  if (days !== null) writes.push(["ironlog.days", days]);
-  if (maxes !== null) writes.push(["ironlog.maxes", maxes]);
-  if (food !== null) writes.push(["ironlog.food.v1", food]);
+function overrideCount(read: ReadRaw): number {
+  const raw = parse(read("ironlog.overrides"));
+  return isObject(raw) ? Object.keys(raw).length : 0;
+}
 
-  // What each key held before, so a failure part-way through can put it back.
-  // A half-applied import is worse than none: the app's in-memory stores still
-  // hold the old data and would write it over whatever half did land.
-  const before = new Map(writes.map(([key]) => [key, readRaw(key)]));
+/** The old food journal, or null when it is missing or was never used. */
+function legacyFood(read: ReadRaw): LegacyFood | null {
+  const raw = parse(read("macroJournal.v1"));
+  if (!isObject(raw)) return null;
+  const food = raw as LegacyFood;
+  const used =
+    [food.foods, food.removedFoods].some((list) => Array.isArray(list) && list.length > 0) ||
+    [food.days, food.foodOv, food.extra?.byDay].some((map) => isObject(map) && Object.keys(map).length > 0) ||
+    [...Object.values(isObject(food.goal) ? food.goal : {}), food.extra?.water].some((v) => finite(v) && v > 0);
+  return used ? food : null;
+}
+
+/**
+ * The previous release skipped the old food journal when any new food data
+ * existed, and marked the import finished all the same. Telling the two apart
+ * takes looking for the old entries among the new ones.
+ */
+function foodWasSkipped(store: RecordStore, food: LegacyFood): boolean {
+  const saved = store.view("food");
+  const days = Object.entries(migrateFood(food, emptyReport()).days);
+  return (
+    days.length > 0 &&
+    !days.some(([date, day]) => {
+      const now = saved[date];
+      if (!now) return false;
+      if (day.entries.length > 0) return day.entries.some((e) => now.entries.some((n) => n.id === e.id));
+      return (day.water > 0 && now.water === day.water) || (day.bw !== null && now.bw === day.bw);
+    })
+  );
+}
+
+/** True when the original build left data here that has not been imported. */
+export function migrationAvailable(store: RecordStore, read: ReadRaw = readLocal): boolean {
+  if (store.getMeta(IMPORTED) !== undefined) return false;
+  const food = legacyFood(read);
+  if (read(OLD_MARKER) !== null) return food !== null && foodWasSkipped(store, food);
+
+  const days = parse(read("ironlog.days"));
+  return (
+    food !== null ||
+    (isObject(days) && Object.values(days).some(isLegacyDay)) ||
+    legacyMaxes(read) !== null ||
+    // Edits to built-in exercises are all some old installs have. The import
+    // cannot carry them, but it is how the user finds out they stayed behind.
+    overrideCount(read) > 0
+  );
+}
+
+/**
+ * Imports the original build's data into whatever is here now. It is only
+ * marked as done after the result has been read back, and doing it again after
+ * an interruption adds nothing twice.
+ */
+export async function runMigration(store: RecordStore, read: ReadRaw = readLocal): Promise<MigrationReport> {
+  if (!migrationAvailable(store, read)) return { ...emptyReport(), reason: "nothing left to import" };
 
   try {
-    backUp();
-    for (const [key, value] of writes) write(key, value);
-    window.localStorage.setItem(MARKER, new Date().toISOString());
-  } catch {
-    for (const [key, raw] of before) {
-      try {
-        if (raw === null) window.localStorage.removeItem(key);
-        else window.localStorage.setItem(key, raw);
-      } catch {
-        // Restoring the smaller original rarely fails; if it does, the backup
-        // still holds it.
-      }
-    }
-    return { ...emptyReport(), reason: "storage refused the import" };
+    const { records, report } = planImport(store, read);
+    const { conflicts } = await store.mergeIn(records);
+    report.conflicts = conflicts.map((c) => describeChange(c.recordId, c.path, c.kept));
+    report.ran = true;
+    await store.writeMeta(IMPORTED, { at: new Date().toISOString(), days: report.days, foodDays: report.foodDays });
+    return report;
+  } catch (cause) {
+    const reason = cause instanceof Error && cause.message !== "" ? cause.message : "the browser refused to save it";
+    return { ...emptyReport(), reason };
   }
-
-  report.customExercises = customsBefore;
-  report.createdExercises = [...ctx.created].sort();
-  report.ran = true;
-  return report;
 }

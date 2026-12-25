@@ -1,28 +1,33 @@
 import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
-import { useEscape } from "../../hooks/useEscape";
+import { Modal } from "../Modal";
 import { EXERCISE_GROUPS } from "../../data/exercises";
 import {
-  dateKey,
-  durationBetween,
+  MONTHS,
+  WEEKDAYS,
   formatDateLong,
   formatDuration,
   formatWeight,
   fromKg,
   keyToDate,
+  monthGrid,
+  sessionMinutes,
   todayKey,
 } from "../../lib/format";
+import { exerciseOf } from "../../lib/library";
 import { READINESS_KEYS, READINESS_MAX } from "../../lib/types";
 import type { DayLog, Exercise, Unit } from "../../lib/types";
 import type { DayMap } from "../../hooks/useDays";
 import { useFood } from "../../hooks/useFood";
-import { ateSomething, dayKcal, totalsFor, num } from "../../lib/food";
+import { ateSomething, dayTotals, num, summarizeDay } from "../../lib/food";
+import type { FoodDay } from "../../lib/food";
 import { setVolume, timedIn } from "../../lib/stats";
 import { Droplet, Scale } from "lucide-react";
 
 interface Props {
   days: DayMap;
-  library: Exercise[];
+  /** Every definition, removed ones included. */
+  catalog: Exercise[];
   unit: Unit;
   onOpenDay: (date: string) => void;
 }
@@ -36,12 +41,6 @@ const GROUP_COLOR: Record<string, string> = {
   "Abs / Core": "#46c78d",
   Other: "#8b9099",
 };
-
-const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const MONTHS = [
-  "January", "February", "March", "April", "May", "June",
-  "July", "August", "September", "October", "November", "December",
-];
 
 function readinessAverage(day: DayLog): number | null {
   if (!day.readinessOn) return null;
@@ -57,11 +56,7 @@ function readinessColor(avg: number): string {
   return "#ff5f6e";
 }
 
-function sessionMinutes(day: DayLog): number | null {
-  return day.manualDurationMin ?? durationBetween(day.sessionStart, day.sessionEnd);
-}
-
-export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
+export function MonthCalendar({ days, catalog, unit, onOpenDay }: Props) {
   const [cursor, setCursor] = useState(() => {
     const now = new Date();
     return { year: now.getFullYear(), month: now.getMonth() };
@@ -69,36 +64,13 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
   const [openDate, setOpenDate] = useState<string | null>(null);
   const [view, setView] = useState<View>("training");
 
-  const { state: foodState } = useFood();
-  const foodGoalKcal = foodState.goal.kcal ?? 0;
+  const { days: foodDays, goals } = useFood();
+  const foodGoalKcal = goals.kcal ?? 0;
 
-  const groupOf = useMemo(() => {
-    const map = new Map<string, string>();
-    library.forEach((e) => map.set(e.id, e.group));
-    return map;
-  }, [library]);
+  const byId = useMemo(() => new Map(catalog.map((e) => [e.id, e])), [catalog]);
+  const cells = useMemo(() => monthGrid(cursor.year, cursor.month), [cursor]);
 
-  const nameOf = useMemo(() => {
-    const map = new Map<string, string>();
-    library.forEach((e) => map.set(e.id, e.name));
-    return map;
-  }, [library]);
-
-  const cells = useMemo(() => {
-    const first = new Date(cursor.year, cursor.month, 1);
-    const total = new Date(cursor.year, cursor.month + 1, 0).getDate();
-    // Grid starts on Monday; JS weeks start on Sunday.
-    const lead = (first.getDay() + 6) % 7;
-
-    const out: { key: string | null; dayNumber: number }[] = [];
-    for (let i = 0; i < lead; i++) out.push({ key: null, dayNumber: 0 });
-    for (let d = 1; d <= total; d++) {
-      out.push({ key: dateKey(new Date(cursor.year, cursor.month, d)), dayNumber: d });
-    }
-    return out;
-  }, [cursor]);
-
-  const isTimed = useMemo(() => timedIn(library), [library]);
+  const isTimed = useMemo(() => timedIn(catalog), [catalog]);
 
   const monthStats = useMemo(() => {
     let sessions = 0;
@@ -106,8 +78,8 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
     let volumeKg = 0;
     let minutes = 0;
 
-    cells.forEach(({ key }) => {
-      if (!key) return;
+    cells.forEach((key) => {
+      if (key === null) return;
       const day = days[key];
       if (!day || day.sets.length === 0) return;
       sessions++;
@@ -119,7 +91,6 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
     return { sessions, sets, volumeKg, minutes };
   }, [cells, days, isTimed]);
 
-  const open = openDate ? (days[openDate] ?? null) : null;
 
   return (
     <>
@@ -206,8 +177,8 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
             </div>
           ))}
 
-          {cells.map(({ key, dayNumber }, i) => {
-            if (!key) return <div className="ov-cell empty" key={`blank-${i}`} />;
+          {cells.map((key, i) => {
+            if (key === null) return <div className="ov-cell empty" key={`blank-${i}`} />;
 
             const day = days[key];
             const hasWork = !!day && day.sets.length > 0;
@@ -225,8 +196,12 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
             const shown = perExercise.slice(0, 3);
             const extra = perExercise.length - shown.length;
 
-            const food = view === "combined" ? foodState.days[key] : undefined;
-            const foodTotals = ateSomething(food) ? { ...totalsFor(food.entries), kcal: dayKcal(food) } : null;
+            const food = view === "combined" ? foodDays[key] : undefined;
+            const foodTotals = ateSomething(food) ? dayTotals(food) : null;
+            const contents = [
+              hasWork ? `${day.sets.length} ${day.sets.length === 1 ? "set" : "sets"}` : "",
+              summarizeDay(food, unit),
+            ].filter((part) => part !== "");
             const ate = foodTotals !== null;
 
             const classes = [
@@ -242,11 +217,12 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
               <button
                 className={classes}
                 key={key}
-                onClick={() => hasWork && setOpenDate(key)}
-                aria-label={`${formatDateLong(key)}${hasWork ? `, ${day.sets.length} sets` : ", nothing logged"}`}
+                aria-disabled={contents.length === 0}
+                onClick={() => contents.length > 0 && setOpenDate(key)}
+                aria-label={`${formatDateLong(key)}, ${contents.join(", ") || "nothing logged"}`}
               >
                 <div className="ov-day-head">
-                  <span className="ov-date">{dayNumber}</span>
+                  <span className="ov-date">{Number(key.slice(8))}</span>
                   {avg !== null && (
                     <span className="ov-rdot" style={{ background: readinessColor(avg) }} />
                   )}
@@ -255,7 +231,7 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
 
                 <div className="ov-body">
                   {shown.map(({ id, count }) => {
-                    const color = GROUP_COLOR[groupOf.get(id) ?? "Other"] ?? GROUP_COLOR.Other;
+                    const color = GROUP_COLOR[byId.get(id)?.group ?? "Other"] ?? GROUP_COLOR.Other;
                     return (
                       <div
                         className="ov-ex"
@@ -266,7 +242,7 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
                           color,
                         }}
                       >
-                        <span className="ov-ex-name">{nameOf.get(id) ?? "Unknown"}</span>
+                        <span className="ov-ex-name">{byId.get(id)?.name ?? "Unknown"}</span>
                         <span className="ov-ex-sets">{count}</span>
                       </div>
                     );
@@ -324,11 +300,12 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
         </div>
       </div>
 
-      {openDate && open && (
+      {openDate !== null && (
         <DayModal
           date={openDate}
-          day={open}
-          nameOf={nameOf}
+          day={days[openDate]}
+          food={view === "combined" ? foodDays[openDate] : undefined}
+          catalog={catalog}
           unit={unit}
           onClose={() => setOpenDate(null)}
           onOpenDay={() => {
@@ -343,28 +320,27 @@ export function MonthCalendar({ days, library, unit, onOpenDay }: Props) {
 
 interface ModalProps {
   date: string;
-  day: DayLog;
-  nameOf: Map<string, string>;
+  day: DayLog | undefined;
+  /** Given when the calendar is showing food as well. */
+  food: FoodDay | undefined;
+  catalog: Exercise[];
   unit: Unit;
   onClose: () => void;
   onOpenDay: () => void;
 }
 
-function DayModal({ date, day, nameOf, unit, onClose, onOpenDay }: ModalProps) {
-  useEscape(onClose);
-
-  const avg = readinessAverage(day);
-  const minutes = sessionMinutes(day);
+function DayModal({ date, day, food, catalog, unit, onClose, onOpenDay }: ModalProps) {
+  const avg = day ? readinessAverage(day) : null;
+  const minutes = day ? sessionMinutes(day) : null;
+  const rating = day?.rating ?? 0;
+  const sets = day?.sets ?? [];
+  const isTimed = timedIn(catalog);
+  const eaten = summarizeDay(food, unit);
   const d = keyToDate(date);
 
   return (
-    <div
-      className="day-modal-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="day-modal" role="dialog" aria-modal="true" aria-label={formatDateLong(date)}>
+    <Modal label={formatDateLong(date)} onClose={onClose}>
+      <div className="day-modal">
         <div className="day-modal-head">
           <div className="day-modal-title">
             {WEEKDAYS[(d.getDay() + 6) % 7]}, {MONTHS[d.getMonth()].slice(0, 3)} {d.getDate()}
@@ -390,20 +366,21 @@ function DayModal({ date, day, nameOf, unit, onClose, onOpenDay }: ModalProps) {
             </div>
           )}
 
-          {day.rating > 0 && (
+          {rating > 0 && (
             <div className="meter-solo">
               <div className="meter-head">
                 <span className="meter-label">Session</span>
-                <span className="meter-val">{day.rating}</span>
+                <span className="meter-val">{rating}</span>
               </div>
               <div className="meter-cells">
                 {Array.from({ length: READINESS_MAX }, (_, i) => i + 1).map((n) => (
-                  <span key={n} className={n <= day.rating ? "cell on" : "cell"} />
+                  <span key={n} className={n <= rating ? "cell on" : "cell"} />
                 ))}
               </div>
             </div>
           )}
 
+          {sets.length > 0 && (
           <table className="log preview">
             <thead>
               <tr>
@@ -413,10 +390,10 @@ function DayModal({ date, day, nameOf, unit, onClose, onOpenDay }: ModalProps) {
               </tr>
             </thead>
             <tbody>
-              {day.sets.map((s) => (
+              {sets.map((s) => (
                 <tr key={s.id}>
                   <td>
-                    <div className="ex-cell">{nameOf.get(s.exerciseId) ?? "Unknown"}</div>
+                    <div className="ex-cell">{exerciseOf(s.exerciseId, catalog).name}</div>
                   </td>
                   <td className="ralign">
                     <span className="wt">
@@ -425,22 +402,43 @@ function DayModal({ date, day, nameOf, unit, onClose, onOpenDay }: ModalProps) {
                     </span>
                   </td>
                   <td className="ralign">
-                    <span className="reps">{s.reps}</span>
+                    <span className="reps">
+                      {s.reps}
+                      {isTimed(s) && <span className="u">s</span>}
+                    </span>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          )}
 
-          {day.notesOn && day.notes.trim() !== "" && <p className="modal-note">{day.notes}</p>}
+          {day?.notesOn && day.notes.trim() !== "" && <p className="modal-note">{day.notes}</p>}
+
+          {food && eaten !== "" && (
+            <div className="day-food">
+              <div className="meter-label">Food</div>
+              <p className="modal-note">{eaten}</p>
+              {food.entries.length > 0 && (
+                <ul>
+                  {food.entries.map((e) => (
+                    <li key={e.id}>
+                      <span>{e.name}</span>
+                      <span>{Math.round((e.kcal * e.qty) / 100)} kcal</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="day-modal-foot">
           <button className="btn btn-primary" onClick={onOpenDay}>
-            Open this day
+            Open this workout day
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

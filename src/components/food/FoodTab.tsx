@@ -1,157 +1,164 @@
 import { useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import { TodayPane } from "./TodayPane";
 import { PantryPane } from "./PantryPane";
 import { GoalsPane } from "./GoalsPane";
 import { FoodCalendar } from "./FoodCalendar";
 import { TrendsPane } from "./TrendsPane";
 import { ScanModal } from "./ScanModal";
+import { TabList, TabPanel } from "../TabList";
+import { UndoBar } from "../UndoBar";
 import { useFood } from "../../hooks/useFood";
-import { todayKey, uid } from "../../lib/format";
+import { useToday } from "../../hooks/useToday";
+import { putBack, useUndo } from "../../hooks/useUndo";
+import { DEFAULT_FOODS } from "../../data/foods";
+import { entryFor } from "../../lib/food";
+import type { Food, FoodEntry } from "../../lib/food";
+import { latestBodyweight } from "../../lib/stats";
 import type { Unit } from "../../lib/types";
 
 interface Props {
   unit: Unit;
+  /** False while another tab is showing. */
+  active: boolean;
 }
 
 type Pane = "today" | "trends" | "pantry" | "goals";
 
-const PANES: { key: Pane; label: string }[] = [
-  { key: "today", label: "Today" },
-  { key: "trends", label: "Trends" },
-  { key: "pantry", label: "Pantry" },
-  { key: "goals", label: "Goals" },
-];
-
-export function FoodTab({ unit }: Props) {
+export function FoodTab({ unit, active }: Props) {
   const [pane, setPane] = useState<Pane>("today");
-  const [date, setDate] = useState(todayKey());
+  // Null means "whatever today is"; any other date was picked and stays put.
+  const [picked, setPicked] = useState<string | null>(null);
+  const today = useToday();
+  const date = picked ?? today;
   const [calendarOpen, setCalendarOpen] = useState(false);
-  const [scanOpen, setScanOpen] = useState(false);
-  const { state, pantry, getDay, updateDay, setGoals, addFood, removeFood } = useFood();
+  /** The day being scanned for, fixed when the scanner opens. Null while it is closed. */
+  const [scanDate, setScanDate] = useState<string | null>(null);
+  const { days, goals, pantry, hidden, getDay, updateDay, setGoals, addFood, removeFood, restoreFood } = useFood();
+  const { undo, offerUndo, dismissUndo } = useUndo();
 
   // Per-kg targets need a weight; the most recent one on or before today is the
   // best guess, since bodyweight is not logged every day.
-  const latestBodyweight = useMemo(() => {
-    const today = todayKey();
-    const dated = Object.entries(state.days)
-      .filter(([key, d]) => d.bw !== null && key <= today)
-      .sort(([a], [b]) => b.localeCompare(a));
-    return dated.length > 0 ? dated[0][1].bw : null;
-  }, [state.days]);
+  const bodyweight = useMemo(() => latestBodyweight(days, today), [days, today]);
+
+  const goTo = (next: string) => setPicked(next === today ? null : next);
+
+  function removeEntry(entry: FoodEntry) {
+    const index = getDay(date).entries.findIndex((e) => e.id === entry.id);
+    updateDay(date, (d) => ({ ...d, entries: d.entries.filter((e) => e.id !== entry.id) }));
+    offerUndo({
+      label: `${entry.name} removed`,
+      run: () => updateDay(date, (d) => ({ ...d, entries: putBack(d.entries, entry, index) })),
+    });
+  }
+
+  function removeFromPantry(food: Food) {
+    const builtIn = DEFAULT_FOODS.some((f) => f.id === food.id);
+    removeFood(food.id);
+    offerUndo({
+      label: `${food.name} removed from the pantry`,
+      run: () => (builtIn ? restoreFood(food.id) : addFood(food)),
+    });
+  }
+
+  const tabs: { key: Pane; label: ReactNode }[] = [
+    { key: "today", label: "Today" },
+    { key: "trends", label: "Trends" },
+    {
+      key: "pantry",
+      label: (
+        <>
+          Pantry
+          {pantry.length > 0 && <span className="mc-badge">{pantry.length}</span>}
+        </>
+      ),
+    },
+    { key: "goals", label: "Goals" },
+  ];
 
   return (
     <div className="mc">
-      <div className="mc-tabs" role="tablist" aria-label="Food sections">
-        {PANES.map(({ key, label }) => (
-          <button
-            key={key}
-            role="tab"
-            aria-selected={pane === key}
-            className={pane === key ? "mc-tab on" : "mc-tab"}
-            onClick={() => setPane(key)}
-          >
-            {label}
-            {key === "pantry" && pantry.length > 0 && (
-              <span className="mc-badge">{pantry.length}</span>
-            )}
-          </button>
-        ))}
-      </div>
+      <TabList id="food" label="Food sections" tabs={tabs} value={pane} onChange={setPane} className="mc-tabs" tabClass="mc-tab" />
 
-      {pane === "today" && (
-        <TodayPane
-          date={date}
-          onDateChange={setDate}
-          day={getDay(date)}
-          pantry={pantry}
-          goals={state.goal}
-          unit={unit}
-          onUpdateDay={(patch) => updateDay(date, patch)}
-          onOpenGoals={() => setPane("goals")}
-          onOpenCalendar={() => setCalendarOpen(true)}
-          onOpenScan={() => setScanOpen(true)}
-        />
-      )}
+      <TabPanel id="food" tab={pane}>
+        {pane === "today" && (
+          <TodayPane
+            date={date}
+            onDateChange={goTo}
+            day={getDay(date)}
+            pantry={pantry}
+            goals={goals}
+            unit={unit}
+            onUpdateDay={(patch) => updateDay(date, patch)}
+            onRemoveEntry={removeEntry}
+            onOpenGoals={() => setPane("goals")}
+            onOpenCalendar={() => setCalendarOpen(true)}
+            onOpenScan={() => setScanDate(date)}
+          />
+        )}
 
-      {scanOpen && (
+        {/* Its charts are too heavy to keep up behind another tab. */}
+        {pane === "trends" && active && (
+          <TrendsPane
+            days={days}
+            goals={goals}
+            unit={unit}
+            today={today}
+            onOpenDay={(next) => {
+              goTo(next);
+              setPane("today");
+            }}
+            onOpenGoals={() => setPane("goals")}
+          />
+        )}
+
+        {pane === "pantry" && (
+          <PantryPane
+            pantry={pantry}
+            hidden={hidden}
+            onAdd={addFood}
+            onRemove={removeFromPantry}
+            onRestore={restoreFood}
+            onOpenScan={() => setScanDate(date)}
+          />
+        )}
+
+        {pane === "goals" && <GoalsPane goals={goals} onChange={setGoals} unit={unit} bodyweight={bodyweight} />}
+      </TabPanel>
+
+      {scanDate !== null && (
         <ScanModal
           pantry={pantry}
-          date={date}
-          onClose={() => setScanOpen(false)}
+          date={scanDate}
+          onClose={() => setScanDate(null)}
           onSave={(food, log) => {
+            // Both in one turn, so they are saved in one transaction: never a
+            // meal without its food, or the other way round.
             addFood(food);
-            // A scanned food is worth keeping either way; logging it to the day
-            // is what makes the scan a one-step action rather than two.
             if (log !== null) {
-              updateDay(date, (day) => ({
-                ...day,
-                entries: [
-                  ...day.entries,
-                  {
-                    id: uid(),
-                    foodId: food.id,
-                    name: food.name,
-                    type: food.type,
-                    qty: log.qty,
-                    unit: log.unit,
-                    kcal: food.kcal,
-                    fat: food.fat,
-                    carbs: food.carbs,
-                    fiber: food.fiber,
-                    protein: food.protein,
-                  },
-                ],
-              }));
+              const entry = entryFor(food, log.qty, log.unit);
+              updateDay(scanDate, (day) => ({ ...day, entries: [...day.entries, entry] }));
             }
-            setScanOpen(false);
+            setScanDate(null);
           }}
         />
       )}
 
       {calendarOpen && (
         <FoodCalendar
-          days={state.days}
-          goals={state.goal}
+          days={days}
+          goals={goals}
           unit={unit}
           initialDate={date}
           onPick={(next) => {
-            setDate(next);
+            goTo(next);
             setCalendarOpen(false);
           }}
           onClose={() => setCalendarOpen(false)}
         />
       )}
 
-      {pane === "trends" && (
-        <TrendsPane
-          days={state.days}
-          goals={state.goal}
-          unit={unit}
-          onOpenDay={(next) => {
-            setDate(next);
-            setPane("today");
-          }}
-          onOpenGoals={() => setPane("goals")}
-        />
-      )}
-
-      {pane === "pantry" && (
-        <PantryPane
-          pantry={pantry}
-          onAdd={addFood}
-          onRemove={removeFood}
-          onOpenScan={() => setScanOpen(true)}
-        />
-      )}
-
-      {pane === "goals" && (
-        <GoalsPane
-          goals={state.goal}
-          onChange={setGoals}
-          unit={unit}
-          bodyweight={latestBodyweight}
-        />
-      )}
+      <UndoBar undo={undo} onDismiss={dismissUndo} />
     </div>
   );
 }

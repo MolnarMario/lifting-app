@@ -10,8 +10,9 @@ import {
   fmt,
   legendChipClass,
   plateInk,
+  planLoad,
+  readWeight,
   round2,
-  snapRequest,
   solveLoad,
 } from "../../lib/plates";
 import type { BarDimsKey, PlateDefaults } from "../../lib/plates";
@@ -37,6 +38,8 @@ export function PlatesTab({ unit, preset }: Props) {
     const d = defaultsFor(unit);
     return d.requested === null ? "" : fmt(d.requested);
   });
+  /** Text that was typed or pasted and could not be read as a weight. */
+  const [refused, setRefused] = useState<string | null>(null);
   const weightRef = useRef<HTMLInputElement>(null);
 
   // Switching units swaps the whole plate set, so start from that unit's defaults.
@@ -47,14 +50,17 @@ export function PlatesTab({ unit, preset }: Props) {
     const next = defaultsFor(unit);
     setState(next);
     setInput(next.requested === null ? "" : fmt(next.requested));
+    setRefused(null);
   }, [unit]);
 
   const presetNonce = preset?.nonce;
   useEffect(() => {
     if (!preset) return;
-    const value = clamp(round2(preset.value), 0, config.maxWeight);
+    // Not clamped: a set too light or too heavy for this bar should say so.
+    const value = round2(preset.value);
     setState((prev) => ({ ...prev, requested: value <= 0 ? null : value, recordMode: false }));
     setInput(value <= 0 ? "" : fmt(value));
+    setRefused(null);
     // Keyed on the nonce so the same weight can be sent twice.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [presetNonce]);
@@ -62,7 +68,7 @@ export function PlatesTab({ unit, preset }: Props) {
   const activePlates =
     state.recordMode && unit === "kg" ? config.platesRecord : config.plates;
 
-  const snap = snapRequest(
+  const plan = planLoad(
     state.requested,
     unit,
     state.barWeight,
@@ -72,8 +78,8 @@ export function PlatesTab({ unit, preset }: Props) {
   );
 
   const result = useMemo(
-    () => solveLoad(snap.value, state.barWeight, state.collarsWeight, activePlates),
-    [snap.value, state.barWeight, state.collarsWeight, activePlates],
+    () => solveLoad(plan.value, state.barWeight, state.collarsWeight, activePlates),
+    [plan.value, state.barWeight, state.collarsWeight, activePlates],
   );
 
   const dims = RIG_DIMS[state.barDimsKey] ?? RIG_DIMS[20];
@@ -88,6 +94,7 @@ export function PlatesTab({ unit, preset }: Props) {
 
   function setRequested(value: number | null, syncInput: boolean) {
     setState((prev) => ({ ...prev, requested: value }));
+    setRefused(null);
     if (syncInput) setInput(value === null ? "" : fmt(value));
   }
 
@@ -98,31 +105,17 @@ export function PlatesTab({ unit, preset }: Props) {
   }
 
   function handleInput(raw: string) {
-    let text = raw.replace(/,/g, ".").replace(/[^0-9.]/g, "");
-
-    if (unit === "lb") {
-      text = text.replace(/\./g, "");
-    } else {
-      const parts = text.split(".");
-      if (parts.length > 2) text = `${parts[0]}.${parts.slice(1).join("")}`;
-      const dot = text.indexOf(".");
-      // kg plates go down to 0.25, so allow two decimals.
-      if (dot >= 0 && text.length - dot > 3) text = text.slice(0, dot + 3);
-    }
-
-    setInput(text);
-
-    if (text === "" || text === ".") {
-      setState((prev) => ({ ...prev, requested: null }));
+    const read = readWeight(raw);
+    if (read === null) {
+      setRefused(raw.trim().slice(0, 20));
       return;
     }
-    const parsed = parseFloat(text);
-    setState((prev) => ({ ...prev, requested: Number.isFinite(parsed) ? parsed : null }));
+    setInput(read.text);
+    setRequested(read.value, false);
   }
 
-  // The prompt line has a strict precedence: the two easter eggs outrank
-  // everything, then the kg record-mode offer, then the plain rounding and
-  // minimum notices.
+  // What is on the bar comes first: the two easter eggs are extras, and must
+  // not hide that the load differs from what was asked for.
   const isIwf =
     state.barDimsKey === IWF_BAR_DIMS &&
     state.requested !== null &&
@@ -130,17 +123,19 @@ export function PlatesTab({ unit, preset }: Props) {
 
   const isEgg = !isIwf && state.requested !== null && state.requested > config.eggLimit;
 
-  const offerRecordMode = !isIwf && !isEgg && snap.snapped && unit === "kg" && !state.recordMode;
-  const roundedNote = !isIwf && !isEgg && snap.snapped && unit === "lb";
-  const belowMin = !isIwf && !isEgg && !snap.snapped && result.status === "below-min";
-
-  const note = belowMin
-    ? `Minimum ${fmt(result.minWeight)} ${unit}`
-    : roundedNote
-      ? `Rounded to ${fmt(result.totalWeight)} ${unit}`
-      : "";
-
-  const showPrompt = isIwf || isEgg || offerRecordMode || roundedNote || belowMin;
+  const asked = `${fmt(state.requested ?? 0)} ${unit}`;
+  const loaded = `${fmt(result.totalWeight)} ${unit}`;
+  const note =
+    refused !== null
+      ? `“${refused}” is not a weight. Use digits, with a point or comma for decimals.`
+      : plan.belowMin
+        ? `${asked} is below the minimum: the bar${state.collarsWeight > 0 ? " and collars weigh" : " weighs"} ${fmt(result.minWeight)} ${unit}`
+        : plan.aboveMax
+          ? `Asked for ${asked}, loaded ${loaded}, the most this goes to`
+          : plan.rounded
+            ? `Asked for ${asked}, rounded to ${loaded}`
+            : "";
+  const offerRecordMode = refused === null && plan.rounded && unit === "kg" && !state.recordMode;
 
   // Loading past the end of the sleeve is physically impossible — and the cue
   // for the original's Ronnie Coleman flash.
@@ -154,7 +149,7 @@ export function PlatesTab({ unit, preset }: Props) {
           <span
             className={
               "pl-value" +
-              (isBlank ? " is-empty" : result.status === "rounded" ? " is-rounded" : "")
+              (isBlank ? " is-empty" : plan.rounded || plan.aboveMax ? " is-rounded" : "")
             }
           >
             {isBlank ? "—" : fmt(result.totalWeight)}
@@ -227,9 +222,15 @@ export function PlatesTab({ unit, preset }: Props) {
             </button>
           </div>
 
-          {showPrompt && (
-            <div className={isIwf ? "pl-prompt is-iwf" : "pl-prompt"}>
-              {offerRecordMode && (
+          <div role="status">
+            {note !== "" && (
+              <div className="pl-prompt">
+                <span className="pl-prompt-text">{note}</span>
+              </div>
+            )}
+
+            {offerRecordMode && (
+              <div className="pl-prompt">
                 <span className="pl-prompt-record">
                   <span className="pl-prompt-text">Use micro plates?</span>
                   <button
@@ -244,25 +245,26 @@ export function PlatesTab({ unit, preset }: Props) {
                     className="pl-prompt-btn"
                     type="button"
                     aria-label="Keep standard plates"
-                    onClick={() => setRequested(snap.value, true)}
+                    onClick={() => setRequested(plan.value, true)}
                   >
                     ✗
                   </button>
                 </span>
-              )}
-              {note !== "" && <span className="pl-prompt-text">{note}</span>}
+              </div>
+            )}
 
-              {isEgg && (
-                <span className="pl-prompt-text pl-prompt-egg">
-                  Relax, buddy. You&apos;re not Jimmy Kolb.
-                </span>
-              )}
-
-              {isIwf && (
-                <span className="pl-prompt-iwf">NEW ALL TIME FEMALE IWF WORLD RECORD</span>
-              )}
-            </div>
-          )}
+            {(isEgg || isIwf) && (
+              <div className={isIwf ? "pl-prompt is-iwf" : "pl-prompt"}>
+                {isIwf ? (
+                  <span className="pl-prompt-iwf">NEW ALL TIME FEMALE IWF WORLD RECORD</span>
+                ) : (
+                  <span className="pl-prompt-text pl-prompt-egg">
+                    Relax, buddy. You&apos;re not Jimmy Kolb.
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="pl-sliderwrap">
@@ -330,6 +332,7 @@ export function PlatesTab({ unit, preset }: Props) {
             onClick={() => {
               setState((prev) => ({ ...prev, recordMode: false, requested: null }));
               setInput("");
+              setRefused(null);
               weightRef.current?.focus();
             }}
           >

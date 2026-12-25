@@ -1,0 +1,129 @@
+import { useState } from "react";
+import { Download, Upload, X } from "lucide-react";
+import { Modal } from "./Modal";
+import { ConfirmButton } from "./ConfirmButton";
+import { appStore } from "../lib/appStore";
+import { buildBackup, download, readBackup } from "../lib/backup";
+import type { ReadBackup } from "../lib/backup";
+import { restoreOriginals } from "../lib/migrate";
+
+interface Props {
+  onClose: () => void;
+}
+
+type Loaded = Extract<ReadBackup, { ok: true }>;
+
+export function downloadBackup() {
+  download(buildBackup(appStore().snapshot()));
+}
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+function describe(file: Loaded): string {
+  const count = (kind: string) => file.records.filter((r) => r.id.startsWith(`${kind}/`)).length;
+  const saved = new Date(file.savedAt);
+  const when = Number.isNaN(saved.getTime()) ? "" : ` from ${saved.toLocaleDateString()}`;
+  return (
+    `Backup${when}: ${plural(count("workout"), "workout day", "workout days")} and ` +
+    `${plural(count("food"), "food day", "food days")}.` +
+    (file.skipped > 0 ? ` ${plural(file.skipped, "record is", "records are")} not fully readable.` : "")
+  );
+}
+
+export function DataModal({ onClose }: Props) {
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function load(file: File) {
+    setMessage("");
+    const result = readBackup(await file.text());
+    setLoaded(result.ok ? result : null);
+    if (!result.ok) setMessage(result.error);
+  }
+
+  async function restore(file: Loaded, mode: "add" | "replace") {
+    setBusy(true);
+    try {
+      if (mode === "replace") {
+        await appStore().replaceAll(file.records);
+        setMessage("Restored. This device now holds what was in the backup.");
+      } else {
+        const { conflicts } = await appStore().mergeIn(file.records);
+        setMessage(
+          conflicts.length === 0
+            ? "Restored everything that was missing."
+            : `Restored what was missing. ${plural(conflicts.length, "value", "values")} differed from what is here, and yours were kept.`,
+        );
+      }
+      setLoaded(null);
+      // Only matters to someone who never imported the original build's data. The
+      // log itself is already back, so a failure here is not worth an alarm.
+      await restoreOriginals(appStore(), file.originals, file.meta).catch(() => undefined);
+    } catch (cause) {
+      setMessage(`The backup could not be saved here (${cause instanceof Error ? cause.message : String(cause)}). Nothing was changed.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal label="Backup and restore" onClose={onClose}>
+      <div className="day-modal">
+        <div className="day-modal-head">
+          <div className="day-modal-title">Backup and restore</div>
+          <button className="day-modal-x" onClick={onClose} aria-label="Close">
+            <X aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="day-modal-body">
+          <p className="modal-note">
+            Your log is only in this browser. A backup file is how to keep it safe or move it to
+            another device.
+          </p>
+          <div className="reset-list">
+            <button className="btn btn-primary" onClick={downloadBackup}>
+              <Download aria-hidden="true" />
+              Download a backup
+            </button>
+            <label className="btn btn-ghost file-btn">
+              <Upload aria-hidden="true" />
+              Restore from a file
+              <input
+                type="file"
+                accept="application/json,.json"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  // Cleared so picking the same file again still counts as a change.
+                  event.target.value = "";
+                  if (file) void load(file);
+                }}
+              />
+            </label>
+          </div>
+
+          {loaded !== null && (
+            <div className="restore">
+              <p className="modal-note">{describe(loaded)}</p>
+              <div className="reset-list">
+                <button className="btn btn-primary" disabled={busy} onClick={() => void restore(loaded, "add")}>
+                  Add what is missing here
+                </button>
+                <ConfirmButton
+                  label="Replace everything here"
+                  confirm="Delete what is here and use the backup?"
+                  onConfirm={() => void restore(loaded, "replace")}
+                />
+              </div>
+            </div>
+          )}
+
+          <p className="hint" role="status">
+            {message}
+          </p>
+        </div>
+      </div>
+    </Modal>
+  );
+}

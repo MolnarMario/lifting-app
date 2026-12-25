@@ -39,6 +39,12 @@ export interface SetEntry {
   beltless?: boolean;
   straps?: boolean;
   kneeGear?: string | null;
+  /**
+   * What `reps` counts. Recorded with the set, so changing or removing the
+   * exercise later cannot turn seconds into reps. Older sets lack it and fall
+   * back to the exercise.
+   */
+  measure?: "reps" | "seconds";
 }
 
 export interface DayLog {
@@ -69,6 +75,15 @@ export interface Exercise {
   kneeGear?: boolean;
   /** Held for time rather than counted in reps. */
   timed?: boolean;
+  /** Removed from the pickers. The definition stays, because old sets point at it. */
+  archived?: boolean;
+}
+
+/** One-rep maxes in kg. */
+export interface Maxes {
+  squat: number | null;
+  bench: number | null;
+  deadlift: number | null;
 }
 
 export function emptyReadiness(): Readiness {

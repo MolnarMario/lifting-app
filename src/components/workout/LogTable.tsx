@@ -1,11 +1,13 @@
 import { Dumbbell, Layers, Pencil, Trash2 } from "lucide-react";
 import { formatWeight, fromKg } from "../../lib/format";
+import { exerciseOf } from "../../lib/library";
 import { setVolume, timedIn } from "../../lib/stats";
 import type { Exercise, SetEntry, Unit } from "../../lib/types";
 
 interface Props {
   sets: SetEntry[];
-  library: Exercise[];
+  /** Every definition, removed ones included: old sets still use them. */
+  catalog: Exercise[];
   unit: Unit;
   editingId: string | null;
   onEdit: (set: SetEntry) => void;
@@ -34,7 +36,7 @@ function intensityLabel(set: SetEntry): { text: string; className: string } {
 
 export function LogTable({
   sets,
-  library,
+  catalog,
   unit,
   editingId,
   onEdit,
@@ -51,7 +53,7 @@ export function LogTable({
     );
   }
 
-  const nameOf = (id: string) => library.find((e) => e.id === id)?.name ?? "Unknown exercise";
+  const nameOf = (id: string) => exerciseOf(id, catalog).name;
 
   // Set numbers run per exercise across the whole day.
   const seen = new Map<string, number>();
@@ -62,8 +64,8 @@ export function LogTable({
   });
 
   // A timed hold's `reps` are seconds, so it counts toward neither total.
-  const isTimed = timedIn(library);
-  const totalReps = sets.reduce((sum, s) => sum + (isTimed(s.exerciseId) ? 0 : s.reps), 0);
+  const isTimed = timedIn(catalog);
+  const totalReps = sets.reduce((sum, s) => sum + (isTimed(s) ? 0 : s.reps), 0);
   const volumeKg = setVolume(sets, isTimed);
   const heaviestKg = sets.reduce((best, s) => Math.max(best, s.weight), 0);
 
@@ -121,7 +123,14 @@ export function LogTable({
                     </span>
                   </td>
                   <td className="ralign">
-                    <span className="reps">{set.reps}</span>
+                    <span className="reps">
+                      {set.reps}
+                      {isTimed(set) && (
+                        <span className="u" title="seconds held">
+                          s
+                        </span>
+                      )}
+                    </span>
                   </td>
                   <td className="ctr">
                     <span className={intensity.className}>{intensity.text}</span>

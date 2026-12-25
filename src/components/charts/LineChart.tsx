@@ -2,7 +2,8 @@ import { useMemo, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { ChartTip } from "./ChartFrame";
 import { useElementWidth } from "../../hooks/useElementWidth";
-import { labelIndices, linePath, niceScale, scale, snap } from "../../lib/chart";
+import { combine, groupPoints, labelIndices, linePath, niceScale, scale, snap } from "../../lib/chart";
+import type { Combine } from "../../lib/chart";
 
 export interface LineSeries {
   label: string;
@@ -30,8 +31,14 @@ interface Props {
   height?: number;
   /** Y-axis and tooltip number formatting. */
   yFormat: (value: number) => string;
-  /** X-axis label for a data index. */
+  /** How a label reads, on the axis and in the tooltip. */
   xFormat: (label: string) => string;
+  /** Drop the axis labels, for the upper of two charts sharing one timeline. */
+  hideXAxis?: boolean;
+  /** Where each point sits, 0..1 across the plot. Evenly spread edge to edge when left out. */
+  positions?: number[];
+  /** What one mark says when it has to stand for several points. */
+  groupBy?: Combine;
   /** Tooltip contents for the hovered index; null hides the tooltip. */
   tip: (index: number) => { head: string; rows: { label: string; value: string; color?: string }[] } | null;
   refLines?: RefLine[];
@@ -44,6 +51,8 @@ interface Props {
   includeZero?: boolean;
 }
 
+/** Closer together than this, neighbouring points are drawn as one. */
+const MIN_SPACING = 4;
 const PAD = { top: 14, right: 14, bottom: 22, left: 46 };
 
 /**
@@ -59,6 +68,9 @@ export function LineChart({
   height = 190,
   yFormat,
   xFormat,
+  hideXAxis,
+  positions,
+  groupBy = "mean",
   tip,
   refLines = [],
   band,
@@ -72,24 +84,33 @@ export function LineChart({
   const plotW = Math.max(0, width - PAD.left - PAD.right);
   const plotH = Math.max(0, height - PAD.top - PAD.bottom);
 
+  const groups = useMemo(() => groupPoints(labels.length, plotW / MIN_SPACING), [labels.length, plotW]);
+  const grouped = groups.length < labels.length;
+  const drawn = useMemo(
+    () => (grouped ? series.map((s) => groups.map((g) => combine(s.data, g, groupBy))) : series.map((s) => s.data)),
+    [grouped, series, groups, groupBy],
+  );
+
   const axis = useMemo(() => {
     const values = [
-      ...series.flatMap((s) => s.data.filter((v): v is number => v !== null)),
+      ...drawn.flatMap((data) => data.filter((v): v is number => v !== null)),
       ...refLines.map((r) => r.value),
       ...(band ? [band.from, band.to] : []),
     ];
     if (values.length === 0) return niceScale(0, 1);
 
-    const lo = includeZero ? Math.min(0, ...values) : Math.min(...values);
+    const lo = Math.min(...values, ...(includeZero ? [0] : []));
     const hi = Math.max(...values);
     return niceScale(lo, hi, 4);
-  }, [series, refLines, band, includeZero]);
+  }, [drawn, refLines, band, includeZero]);
 
-  const x = (i: number) =>
-    labels.length <= 1 ? PAD.left + plotW / 2 : PAD.left + (i / (labels.length - 1)) * plotW;
+  /** 0..1 across the plot for a point, and for the middle of a group. */
+  const at = (i: number) => positions?.[i] ?? (labels.length <= 1 ? 0.5 : i / (labels.length - 1));
+  const centre = (g: number) => (at(groups[g].start) + at(groups[g].end)) / 2;
+  const x = (g: number) => PAD.left + centre(g) * plotW;
   const y = (v: number) => scale(v, axis.min, axis.max, PAD.top + plotH, PAD.top);
 
-  const xTicks = useMemo(() => labelIndices(labels.length, plotW > 420 ? 6 : 4), [labels.length, plotW]);
+  const xTicks = useMemo(() => labelIndices(groups.length, plotW > 420 ? 6 : 4), [groups.length, plotW]);
 
   /**
    * Null-separated runs, so a gap in logging leaves a gap in the line rather
@@ -97,10 +118,10 @@ export function LineChart({
    */
   const runs = useMemo(
     () =>
-      series.map((s) => {
+      drawn.map((data) => {
         const out: { x: number; y: number }[][] = [];
         let current: { x: number; y: number }[] = [];
-        s.data.forEach((v, i) => {
+        data.forEach((v, i) => {
           if (v === null) {
             if (current.length > 0) out.push(current);
             current = [];
@@ -112,23 +133,47 @@ export function LineChart({
         return out;
       }),
     // x() and y() are rebuilt every render; the deps are what they read.
-    [series, labels, axis, plotW, plotH],
+    [drawn, groups, positions, axis, plotW, plotH],
   );
 
   /** Structural on purpose — the same reader serves pointermove and click. */
   function pointerIndex(e: Pick<ReactPointerEvent<SVGRectElement>, "clientX" | "currentTarget">): number | null {
-    if (labels.length === 0 || plotW <= 0) return null;
-    if (labels.length === 1) return 0;
+    if (groups.length === 0 || plotW <= 0) return null;
     // Points sit inside the padded plot, not across the whole SVG, so the
     // pointer is mapped into plot space before picking the nearest one.
     const box = e.currentTarget.getBoundingClientRect();
-    const px = ((e.clientX - box.left) / box.width) * width - PAD.left;
-    const pos = px / plotW;
-    return Math.min(labels.length - 1, Math.max(0, Math.round(pos * (labels.length - 1))));
+    const pos = (((e.clientX - box.left) / box.width) * width - PAD.left) / plotW;
+    let nearest = 0;
+    for (let g = 1; g < groups.length; g++) {
+      if (Math.abs(centre(g) - pos) < Math.abs(centre(nearest) - pos)) nearest = g;
+    }
+    return nearest;
   }
 
-  const tipData = hover === null ? null : tip(hover);
-  const highlighted = new Set(highlight ?? []);
+  /** A mark for one point has its own readout; a mark for several says what they come to. */
+  function readout(g: number) {
+    const { start, end } = groups[g];
+    if (start === end) return tip(start);
+    const rows = series.flatMap((s, si) => {
+      const v = drawn[si][g];
+      return v === null ? [] : [{ label: `${s.label}, ${groupBy === "max" ? "best" : "average"}`, value: yFormat(v), color: s.color }];
+    });
+    return rows.length === 0 ? null : { head: `${xFormat(labels[start])} – ${xFormat(labels[end])}`, rows };
+  }
+
+  /** The point a click on a group opens: its latest with anything in it. */
+  function pickable(g: number): number {
+    for (let i = groups[g].end; i > groups[g].start; i--) if (series.some((s) => s.data[i] !== null)) return i;
+    return groups[g].start;
+  }
+
+  // Fewer groups after a resize can leave the hover pointing past the end.
+  const over = hover !== null && hover < groups.length ? hover : null;
+  const tipData = over === null ? null : readout(over);
+  const highlighted = useMemo(() => {
+    const marks = highlight ?? [];
+    return new Set(groups.flatMap((g, i) => (marks.some((m) => m >= g.start && m <= g.end) ? [i] : [])));
+  }, [highlight, groups]);
 
   return (
     <div className={hover === null ? "chart-wrap" : "chart-wrap hovering"} ref={ref}>
@@ -175,18 +220,17 @@ export function LineChart({
             </g>
           ))}
 
-          {/* The top panel of a small-multiples pair formats to "", and an
-              empty <text> is markup for nothing — skip it rather than emit it. */}
-          {labels.map((label, i) =>
-            xTicks.has(i) && xFormat(label) !== "" ? (
-              <text key={label} x={snap(x(i))} y={height - 6} textAnchor={i === 0 ? "start" : i === labels.length - 1 ? "end" : "middle"}>
-                {xFormat(label)}
-              </text>
-            ) : null,
-          )}
+          {!hideXAxis &&
+            groups.map((g, i) =>
+              xTicks.has(i) ? (
+                <text key={labels[g.start]} x={snap(x(i))} y={height - 6} textAnchor={i === 0 ? "start" : i === groups.length - 1 ? "end" : "middle"}>
+                  {xFormat(labels[g.start])}
+                </text>
+              ) : null,
+            )}
 
-          {hover !== null && (
-            <line className="chart-crosshair" x1={snap(x(hover))} x2={snap(x(hover))} y1={PAD.top} y2={PAD.top + plotH} />
+          {over !== null && (
+            <line className="chart-crosshair" x1={snap(x(over))} x2={snap(x(over))} y1={PAD.top} y2={PAD.top + plotH} />
           )}
 
           {series.map((s, si) => (
@@ -204,14 +248,14 @@ export function LineChart({
                 ))}
 
               {(s.dots || s.dotsOnly) &&
-                s.data.map((v, i) =>
+                drawn[si].map((v, i) =>
                   v === null ? null : (
                     <circle
                       key={i}
                       className={highlighted.has(i) ? "chart-pr" : "chart-dot"}
                       cx={snap(x(i))}
                       cy={snap(y(v))}
-                      r={highlighted.has(i) ? 5 : hover === i ? 5 : 3.5}
+                      r={highlighted.has(i) ? 5 : over === i ? 5 : 3.5}
                       fill={highlighted.has(i) ? undefined : s.color}
                     />
                   ),
@@ -229,15 +273,13 @@ export function LineChart({
             onPointerLeave={() => setHover(null)}
             onClick={(e) => {
               const i = pointerIndex(e);
-              if (i !== null && onPick) onPick(i);
+              if (i !== null && onPick) onPick(pickable(i));
             }}
           />
         </svg>
       )}
 
-      {tipData && hover !== null && (
-        <ChartTip at={labels.length <= 1 ? 0.5 : hover / (labels.length - 1)} {...tipData} />
-      )}
+      {tipData && over !== null && <ChartTip at={centre(over)} {...tipData} />}
     </div>
   );
 }

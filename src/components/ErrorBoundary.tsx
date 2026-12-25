@@ -1,5 +1,8 @@
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
+import { ConfirmButton } from "./ConfirmButton";
+import { SECTIONS, clearEverything, clearSection, rescueToFile } from "../lib/reset";
+import type { Section } from "../lib/reset";
 
 interface Props {
   children: ReactNode;
@@ -7,17 +10,18 @@ interface Props {
 
 interface State {
   error: Error | null;
+  problem: string;
 }
 
 /**
  * Without this, a render crash on malformed saved data leaves a blank page that
- * reloading cannot fix — the bad data is still in localStorage. The reset button
- * is the escape hatch.
+ * reloading cannot fix, because the bad data is still there. This is the way out:
+ * a copy of everything first, then clearing only what has to go.
  */
 export class ErrorBoundary extends Component<Props, State> {
-  state: State = { error: null };
+  state: State = { error: null, problem: "" };
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return { error };
   }
 
@@ -25,19 +29,16 @@ export class ErrorBoundary extends Component<Props, State> {
     console.error("Ironlog crashed:", error, info.componentStack);
   }
 
-  handleReset = () => {
-    try {
-      Object.keys(window.localStorage)
-        .filter((k) => k.startsWith("ironlog."))
-        .forEach((k) => window.localStorage.removeItem(k));
-    } catch {
-      // Nothing more we can do — reloading is still worth a try.
-    }
-    window.location.reload();
+  /** Clears, then reloads. A failure to clear is shown rather than reloaded away. */
+  clear = (work: Promise<void>) => {
+    work.then(
+      () => window.location.reload(),
+      (cause: unknown) => this.setState({ problem: `Nothing was cleared: ${String(cause)}` }),
+    );
   };
 
   render() {
-    const { error } = this.state;
+    const { error, problem } = this.state;
     if (!error) return this.props.children;
 
     return (
@@ -47,19 +48,51 @@ export class ErrorBoundary extends Component<Props, State> {
             <div className="card-title">Something broke</div>
           </div>
           <p className="modal-note">
-            Ironlog hit an error it could not recover from. Reloading may fix it. If the same error
-            comes back every time, your saved data is likely the cause and clearing it will get the
-            app running again — this permanently deletes your logged sessions.
+            Ironlog hit an error it could not recover from. Your data is still on this device. Save a
+            copy to a file first, then reload.
           </p>
           <pre className="crash-detail">{error.message}</pre>
           <div className="add-bar">
             <button className="btn btn-primary" onClick={() => window.location.reload()}>
               Reload
             </button>
-            <button className="btn btn-danger" onClick={this.handleReset}>
-              Clear saved data
+            <button
+              className="btn btn-ghost"
+              onClick={() => {
+                rescueToFile().catch((cause: unknown) => this.setState({ problem: `No file was saved: ${String(cause)}` }));
+              }}
+            >
+              Download my data
             </button>
           </div>
+          {problem !== "" && (
+            <p className="hint" role="alert">
+              {problem}
+            </p>
+          )}
+
+          <details className="reset">
+            <summary>The same error keeps coming back</summary>
+            <p className="modal-note">
+              Something in the saved data is probably causing it. Clear the part that was on screen
+              when it broke and leave the rest. Cleared data is only in the file you downloaded.
+            </p>
+            <div className="reset-list">
+              {(Object.keys(SECTIONS) as Section[]).map((key) => (
+                <ConfirmButton
+                  key={key}
+                  label={`Clear: ${SECTIONS[key].label}`}
+                  confirm={`Delete ${SECTIONS[key].label.toLowerCase()} for good?`}
+                  onConfirm={() => this.clear(clearSection(key))}
+                />
+              ))}
+              <ConfirmButton
+                label="Clear everything"
+                confirm="Delete everything for good?"
+                onConfirm={() => this.clear(clearEverything())}
+              />
+            </div>
+          </details>
         </div>
       </div>
     );

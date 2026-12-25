@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Droplet, Scale, X } from "lucide-react";
-import { useEscape } from "../../hooks/useEscape";
-import { ateSomething, dayKcal, totalsFor, num } from "../../lib/food";
+import { Modal } from "../Modal";
+import { ateSomething, dayTotals, num, summarizeDay } from "../../lib/food";
 import type { FoodDay, FoodGoals } from "../../lib/food";
-import { dateKey, fromKg, keyToDate, todayKey } from "../../lib/format";
+import { MONTHS, WEEKDAYS, formatDateLong, fromKg, keyToDate, monthGrid, todayKey } from "../../lib/format";
 import type { Unit } from "../../lib/types";
 
 interface Props {
@@ -15,41 +15,17 @@ interface Props {
   onClose: () => void;
 }
 
-const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const MONTHS = [
-  "January", "February", "March", "April", "May", "June",
-  "July", "August", "September", "October", "November", "December",
-];
-
 export function FoodCalendar({ days, goals, unit, initialDate, onPick, onClose }: Props) {
   const start = keyToDate(initialDate);
   const [cursor, setCursor] = useState({ year: start.getFullYear(), month: start.getMonth() });
 
-  useEscape(onClose);
-
-  const cells = useMemo(() => {
-    const first = new Date(cursor.year, cursor.month, 1);
-    const total = new Date(cursor.year, cursor.month + 1, 0).getDate();
-    const lead = (first.getDay() + 6) % 7;
-
-    const out: { key: string | null; dayNumber: number }[] = [];
-    for (let i = 0; i < lead; i++) out.push({ key: null, dayNumber: 0 });
-    for (let d = 1; d <= total; d++) {
-      out.push({ key: dateKey(new Date(cursor.year, cursor.month, d)), dayNumber: d });
-    }
-    return out;
-  }, [cursor]);
+  const cells = useMemo(() => monthGrid(cursor.year, cursor.month), [cursor]);
 
   const kcalGoal = goals.kcal ?? 0;
 
   return (
-    <div
-      className="day-modal-backdrop ov-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="ov-modal" role="dialog" aria-modal="true" aria-label="Food calendar">
+    <Modal label="Food calendar" className="day-modal-backdrop ov-backdrop" onClose={onClose}>
+      <div className="ov-modal">
         <div className="ov-modal-body">
           <div className="mc-cal-head">
             <button
@@ -91,12 +67,12 @@ export function FoodCalendar({ days, goals, unit, initialDate, onPick, onClose }
             </div>
 
             <div className="mc-cal-grid">
-              {cells.map(({ key, dayNumber }, i) => {
-                if (!key) return <div className="mc-cal-cell" key={`blank-${i}`} style={{ opacity: 0 }} />;
+              {cells.map((key, i) => {
+                if (key === null) return <div className="mc-cal-cell" key={`blank-${i}`} style={{ opacity: 0 }} />;
 
                 const day = days[key];
                 const logged = ateSomething(day);
-                const totals = logged ? { ...totalsFor(day.entries), kcal: dayKcal(day) } : null;
+                const totals = logged ? dayTotals(day) : null;
                 const over = kcalGoal > 0 && totals !== null && totals.kcal > kcalGoal;
                 const under = kcalGoal > 0 && totals !== null && totals.kcal <= kcalGoal;
 
@@ -116,9 +92,9 @@ export function FoodCalendar({ days, goals, unit, initialDate, onPick, onClose }
                     className={classes}
                     key={key}
                     onClick={() => onPick(key)}
-                    aria-label={`${key}${totals ? `, ${Math.round(totals.kcal)} kcal` : ", nothing logged"}`}
+                    aria-label={`${formatDateLong(key)}, ${summarizeDay(day, unit) || "nothing logged"}`}
                   >
-                    <div className="mc-cal-day">{dayNumber}</div>
+                    <div className="mc-cal-day">{Number(key.slice(8))}</div>
 
                     {totals ? (
                       <>
@@ -197,6 +173,6 @@ export function FoodCalendar({ days, goals, unit, initialDate, onPick, onClose }
           </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

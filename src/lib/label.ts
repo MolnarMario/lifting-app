@@ -1,4 +1,4 @@
-import type { FoodType } from "./food";
+import type { FoodType } from "./food.ts";
 
 /**
  * Reads a nutrition table out of OCR'd text. Romanian first, but English labels
@@ -109,9 +109,17 @@ export function parseNumber(token: string): number | null {
 /** Number-ish runs, allowing the confusable letters but requiring one real digit. */
 const NUMBER_TOKEN = /[<~≈]?[\dloi][\dloi.,]*/g;
 
-/** "per 100 g" restates the basis on some rows; its 100 must not be read as a value. */
+/** "per 100 g", "la 100 ml", "/100g", "(100 g)": the basis, spelled out as one. */
+const BASIS = /(?:\b(?:per|la|pe|pentru)\b|\/|\()\s*100\s*(?:g|ml)\b/g;
+
+/**
+ * Some rows restate the basis; its 100 must not be read as a value. A bare
+ * "100 g" is left in, because on a bag of sugar that is the carbohydrate row's
+ * real value. Energy is never declared in grams, so there it can only be noise.
+ */
 function stripBasisNoise(line: string): string {
-  return line.replace(/(?:per|la|\/)?\s*\b100\s*(?:g|ml)\b/g, " ");
+  const stripped = line.replace(BASIS, " ");
+  return ENERGY.test(line) ? stripped.replace(/\b100\s*(?:g|ml)\b/g, " ") : stripped;
 }
 
 /** Any unit a nutrition row states its value in. */
@@ -248,6 +256,35 @@ function collect(line: string, pattern: RegExp): number[] {
   return values;
 }
 
+/** Rows below the energy label that can still be part of it: no keyword of their own. */
+function continuation(lines: string[], from: number): string {
+  const out: string[] = [];
+  for (const line of lines.slice(from, from + 3)) {
+    if (isRowLine(line) || SKIP_ROW.test(line) || SUBROW_START.test(line)) break;
+    out.push(line);
+  }
+  return out.join(" ");
+}
+
+/**
+ * Energy numbers whose unit is printed with the label instead of beside them:
+ * "Energy (kJ/kcal) 840/200", or "Energy kJ 840". Returns null when the row
+ * names no unit, which on a US panel means kcal.
+ */
+function unitsFromLabel(body: string, values: number[], column: number): { kcal: number | null; kj: number | null } | null {
+  const order = [...body.matchAll(/k\s*(cal|j)\b/g)].map((m) => (m[1] === "j" ? ("kj" as const) : ("kcal" as const)));
+  const units = [...new Set(order)];
+  if (units.length === 0 || values.length === 0) return null;
+  if (units.length === 1) {
+    const value = atColumn(values, column);
+    return units[0] === "kj" ? { kj: value, kcal: null } : { kcal: value, kj: null };
+  }
+  // Each column repeats the pair.
+  const first = values.length >= (column + 1) * 2 ? column * 2 : 0;
+  const read = (unit: "kj" | "kcal") => values[first + units.indexOf(unit)] ?? null;
+  return { kj: read("kj"), kcal: read("kcal") };
+}
+
 /**
  * Finds an energy figure anywhere, ignoring keywords entirely.
  *
@@ -337,6 +374,36 @@ function validate(fields: MacroValues, found: Record<MacroKey, boolean>, kj: num
   return warnings;
 }
 
+// --- basis -------------------------------------------------------------------
+
+/** "Carbohydrates 100 g" is a value, not a basis; a basis is spelled out, or stands on a line of its own. */
+function declaresPer100(line: string): boolean {
+  if (line.search(BASIS) !== -1) return true;
+  return /\b100\s*(?:g|ml)\b/.test(line) && (!isRowLine(line) || ENERGY.test(line));
+}
+
+const SERVING = /amount per serving|serving size|\b(?:per|1|one) (?:serving|portion)|\b(?:per|pe|la o|o|1) portie|\bportia\b|\bper [\d.,]+ ?(?:g|ml) (?:serving|portion)/;
+
+/** Whether the panel is per serving and, when it says, how much one is. */
+function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | null {
+  if (!SERVING.test(text)) return null;
+  const word = "(?:serving(?: size)?|portion|portie|portia)";
+  const amount = "([\\dloi][\\dloi.,]*)\\s*(g|ml)\\b";
+  // "Serving size 2/3 cup (55 g)", "per portie (30 g)", "per 30 g serving".
+  const match =
+    new RegExp(`\\b${word}[^\\n]*?${amount}`).exec(text) ??
+    new RegExp(`${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`).exec(text);
+  const size = match === null ? null : parseNumber(repairDigits(match[1]));
+  return { size: size !== null && size > 0 ? size : null, unit: match?.[2] === "ml" ? "ml" : "g" };
+}
+
+/** Rescales values declared per serving to per 100. */
+export function per100(fields: MacroValues, servingSize: number): MacroValues {
+  const out = emptyMacros();
+  for (const key of MACRO_KEYS) out[key] = round2((fields[key] * 100) / servingSize);
+  return out;
+}
+
 // --- entry point -------------------------------------------------------------
 
 export function parseLabel(raw: string): LabelParse {
@@ -380,20 +447,30 @@ export function parseLabel(raw: string): LabelParse {
       };
 
       if (ENERGY.test(body) && !/calories from fat/.test(body)) {
-        const kjValue = atColumn(collect(body, KJ_TOKEN), column);
-        if (kjValue !== null) kj = kjValue;
+        // The row can be cut anywhere, even between a number and its unit, so
+        // the lines that carry on from it are read with it. A number that says
+        // kcal or kJ is believed before one that says nothing.
+        const rest = p === parts.length - 1 ? continuation(lines, i + 1) : "";
+        const whole = rest === "" ? body : `${body} ${rest}`;
+        let kjValue = atColumn(collect(whole, KJ_TOKEN), column);
+        let kcalValue = atColumn(collect(whole, KCAL_TOKEN), column);
 
-        const kcalValue = atColumn(collect(body, KCAL_TOKEN), column);
+        if (kcalValue === null && kjValue === null) {
+          const values = valuesFor(body);
+          const labelled = unitsFromLabel(body, values, column);
+          if (labelled !== null) {
+            kjValue = labelled.kj;
+            kcalValue = labelled.kcal;
+          } else {
+            // The US panel writes a bare "Calories 240" with no unit at all.
+            kcalValue = atColumn(values, column);
+          }
+        }
+
+        if (kjValue !== null) kj = kjValue;
         if (kcalValue !== null && !found.kcal) {
           fields.kcal = kcalValue;
           found.kcal = true;
-        } else if (kcalValue === null && kjValue === null && !found.kcal) {
-          // The US panel writes a bare "Calories 240" with no unit at all.
-          const bare = atColumn(valuesFor(body), column);
-          if (bare !== null) {
-            fields.kcal = bare;
-            found.kcal = true;
-          }
         }
         continue;
       }
@@ -435,19 +512,16 @@ export function parseLabel(raw: string): LabelParse {
     warnings.push("Calories were calculated from the kJ value on the label.");
   }
 
-  const declaresHundred = /\b100\s*(?:g|ml)\b/.test(text);
-  const servingPanel = /amount per serving|serving size|per serving|per portie|la o portie/.test(text);
-  const basis: LabelBasis = !declaresHundred && servingPanel ? "serving" : "per100";
-
-  const servingMatch = /serving size[^\n]*?(\d[\d.,]*)\s*(g|ml)\b/.exec(text);
-  const servingSize = basis === "serving" && servingMatch ? parseNumber(servingMatch[1]) : null;
+  const declaresHundred = lines.some(declaresPer100);
+  const serving = servingIn(text);
+  const basis: LabelBasis = !declaresHundred && serving !== null ? "serving" : "per100";
+  const servingSize = basis === "serving" ? (serving?.size ?? null) : null;
 
   if (basis === "serving") {
-    if (servingSize !== null && servingSize > 0) {
-      const factor = 100 / servingSize;
-      for (const key of MACRO_KEYS) fields[key] = round2(fields[key] * factor);
+    if (servingSize !== null) {
+      Object.assign(fields, per100(fields, servingSize));
       warnings.push(
-        `The label is per ${servingSize} ${servingMatch?.[2] ?? "g"} serving; the values below were rescaled to 100.`,
+        `The label is per ${servingSize} ${serving?.unit ?? "g"} serving; the values below were rescaled to 100.`,
       );
     } else {
       warnings.push(
@@ -456,7 +530,7 @@ export function parseLabel(raw: string): LabelParse {
     }
   }
 
-  const liquid = /\b100\s*ml\b/.test(text) || (basis === "serving" && servingMatch?.[2] === "ml");
+  const liquid = /\b100\s*ml\b/.test(text) || (basis === "serving" && serving?.unit === "ml");
 
   return {
     fields,
@@ -464,7 +538,8 @@ export function parseLabel(raw: string): LabelParse {
     type: liquid ? "liquid" : "solid",
     basis,
     servingSize,
-    warnings: [...warnings, ...validate(fields, found, kj)],
+    // Limits per 100 g mean nothing to values that are not per 100 g.
+    warnings: basis === "serving" && servingSize === null ? warnings : [...warnings, ...validate(fields, found, kj)],
     rawText: raw,
   };
 }

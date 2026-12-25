@@ -1,11 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { useMaxes } from "../hooks/useMaxes";
-import { useEscape } from "../hooks/useEscape";
+import { Modal } from "./Modal";
 import { NumberField } from "./NumberField";
 import { fromKg, toKg, roundKg } from "../lib/format";
-import type { Unit } from "../lib/types";
-import type { Maxes } from "../hooks/useMaxes";
+import type { Maxes, Unit } from "../lib/types";
 
 interface Props {
   unit: Unit;
@@ -20,30 +19,40 @@ const LIFTS: { key: keyof Maxes; label: string }[] = [
 
 type Draft = Record<keyof Maxes, string>;
 
+const toText = (kg: number | null, unit: Unit) =>
+  kg === null ? "" : String(Math.round(fromKg(kg, unit) * 10) / 10);
+
+const toMax = (text: string, unit: Unit): number | null => {
+  const n = Number(text);
+  return text.trim() === "" || !Number.isFinite(n) || n <= 0 ? null : roundKg(toKg(n, unit));
+};
+
 function toDraft(maxes: Maxes, unit: Unit): Draft {
-  const one = (kg: number | null) =>
-    kg === null ? "" : String(Math.round(fromKg(kg, unit) * 10) / 10);
-  return { squat: one(maxes.squat), bench: one(maxes.bench), deadlift: one(maxes.deadlift) };
+  return { squat: toText(maxes.squat, unit), bench: toText(maxes.bench, unit), deadlift: toText(maxes.deadlift, unit) };
 }
 
 export function MaxesModal({ unit, onClose }: Props) {
   const [maxes, setMaxes] = useMaxes();
   const [draft, setDraft] = useState<Draft>(() => toDraft(maxes, unit));
 
-  useEscape(onClose);
+  // Another tab can change a max, or the unit, while this is open. Only fields
+  // that no longer mean what is stored are rewritten, so a half-typed "102."
+  // is left alone.
+  useEffect(() => {
+    setDraft((prev) => {
+      const next = { ...prev };
+      for (const { key } of LIFTS) {
+        if (toMax(prev[key], unit) !== maxes[key] && prev[key] !== toText(maxes[key], unit)) {
+          next[key] = toText(maxes[key], unit);
+        }
+      }
+      return next;
+    });
+  }, [maxes, unit]);
 
   function edit(key: keyof Maxes, raw: string) {
     setDraft((prev) => ({ ...prev, [key]: raw }));
-
-    const trimmed = raw.trim();
-    if (trimmed === "") {
-      setMaxes((prev) => ({ ...prev, [key]: null }));
-      return;
-    }
-    const n = Number(trimmed);
-    if (!Number.isNaN(n) && n > 0) {
-      setMaxes((prev) => ({ ...prev, [key]: roundKg(toKg(n, unit)) }));
-    }
+    setMaxes({ [key]: toMax(raw, unit) });
   }
 
   function clearAll() {
@@ -52,13 +61,8 @@ export function MaxesModal({ unit, onClose }: Props) {
   }
 
   return (
-    <div
-      className="day-modal-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="day-modal" role="dialog" aria-modal="true" aria-label="One-rep maxes">
+    <Modal label="One-rep maxes" onClose={onClose}>
+      <div className="day-modal">
         <div className="day-modal-head">
           <div className="day-modal-title">One-Rep Maxes</div>
           <button className="day-modal-x" onClick={onClose} aria-label="Close">
@@ -98,6 +102,6 @@ export function MaxesModal({ unit, onClose }: Props) {
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

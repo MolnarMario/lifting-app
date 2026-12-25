@@ -51,8 +51,9 @@ eating that led to it.
 - **A 92-food pantry** plus your own foods, in grams or ounces, millilitres
   or fluid ounces.
 - **Scan a label.** Photograph the back of a package and the app finds the
-  nutrition table and reads it, on your device. A barcode, when it has one,
-  is looked up on Open Food Facts first.
+  nutrition table and reads it, on your device. A barcode in the photo is
+  looked up on Open Food Facts first, which receives its number. The scanner
+  has a switch to turn that off.
 
 ### See the trend
 
@@ -69,8 +70,14 @@ eating that led to it.
 - **Switch kg and lb freely.** Weights are stored in kilograms and converted
   for display, so changing units never rewrites your history.
 - **Stays in your browser.** No account and no server. If the browser refuses
-  to save (private mode, full storage), a banner says so instead of failing
-  silently.
+  to save (private mode, full storage), a banner names what is not saved yet
+  and lets you retry or download it.
+- **Back it up.** **Backup and restore**, at the bottom of every page, saves
+  everything to one file. Restoring can add what is missing or replace
+  everything.
+- **Undo.** Removing a set, a meal or a food can be taken back for a few
+  seconds, and removed exercises and built-in foods can be restored at any
+  time.
 
 ## Get started
 
@@ -84,7 +91,7 @@ eating that led to it.
    on **+ Food** in the workout calendar to see both together.
 
 Your data lives in this browser only. Using another browser or device, or
-clearing site data, starts empty.
+clearing site data, starts empty, so download a backup now and then.
 
 ## Run it locally
 
@@ -95,8 +102,12 @@ npm install
 npm run dev       # dev server
 npm run build     # typecheck, then build into docs/
 npm run preview   # serve the built output
-npm test          # plates, food, stats, label, OCR, panel, barcode and import tests
+npm test          # every src/**/*.test.ts, under plain Node
+npm run test:e2e  # builds into dist/, then drives it in a real browser
 ```
+
+The browser tests use the Chrome you have installed. Both suites and the build
+run on every pull request.
 
 The label scanner loads its OCR engine (Tesseract, about 6 MB) from jsDelivr
 the first time someone scans. To ship it with the build instead, run
@@ -109,10 +120,14 @@ entry, not the published page.
 
 ## How it works
 
-- **React, TypeScript and Vite**, with no backend. `src/hooks/useLocalStorage.ts`
-  keeps one shared store per key, so every component reading a key sees the
-  same value.
-- **The maths is pure and tested.** Plates, food, statistics, label parsing,
+- **React, TypeScript and Vite**, with no backend.
+- **One record per day.** Workouts and food are stored in IndexedDB by date,
+  with separate records for goals, maxes and each library
+  (`src/lib/records.ts`). An edit shows at once and is saved in the
+  background. Each save re-reads the latest record and merges, so two open
+  tabs keep each other's changes, and a real clash is shown rather than
+  settled silently.
+- **The maths is pure and tested.** Storage, plates, food, statistics, label parsing,
   OCR geometry, finding the table in a photo and barcode handling each live in
   `src/lib/` with no React or DOM, so they run under plain Node.
 - **The plate solver works in the displayed unit.** In lb mode the bar really
@@ -121,21 +136,22 @@ entry, not the published page.
 - **Scanning a whole photo** first reads the frame cheaply only to find where
   the nutrition table is, then reads that crop at a size the OCR engine can
   handle. Romanian and English labels both parse, and per-serving values are
-  rescaled to per 100 g.
+  rescaled to per 100 g. If the serving size can't be read, the app asks for
+  it before saving.
 
 ### Coming from the original build
 
 Ironlog started as a single 424 KB HTML file. That build is kept at
 [`legacy/index.html`](legacy/index.html) as the reference for how everything
-should behave. On first load, if data from it is on the device, a banner
+should behave. If data from it is on the device, a banner
 offers to import it. Exercises are matched by name (an unknown name becomes a
 custom exercise rather than losing its sets), weights convert to kilograms,
 and the food journal comes across. The banner reports what came over and
 names anything with no place in the new build.
 
-The import runs once. The three keys both builds share are copied to
-`ironlog-legacy-backup.v1` first, a name that "Clear saved data" doesn't
-touch, and the old food journal is never modified.
+The import can wait. It only adds: anything logged in the meantime is kept,
+and where the two disagree the banner lists it. The old data itself is never
+changed.
 
 ## License
 

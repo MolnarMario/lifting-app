@@ -1,4 +1,5 @@
-import { formatDateShort, todayKey } from "../../lib/format";
+import type { KeyboardEvent } from "react";
+import { dateLabeler, formatDateShort, todayKey } from "../../lib/format";
 import type { HeatCell } from "../../lib/stats";
 
 interface Props {
@@ -31,14 +32,30 @@ function stepFor(sets: number, max: number): number {
  * actually been showing up", which no per-month view can.
  */
 export function Heatmap({ cells, weeks, onPick }: Props) {
-  const max = Math.max(1, ...cells.map((c) => c.sets));
+  const max = cells.reduce((most, c) => Math.max(most, c.sets), 1);
   const today = todayKey();
 
-  const byWeek = weeks.map((_, i) => {
-    const column = new Array<HeatCell | null>(7).fill(null);
-    for (const cell of cells) if (cell.week === i) column[cell.weekday] = cell;
-    return column;
-  });
+  const byWeek = weeks.map(() => new Array<HeatCell | null>(7).fill(null));
+  for (const cell of cells) byWeek[cell.week][cell.weekday] = cell;
+  const label = weeks.length === 0 ? formatDateShort : dateLabeler(weeks[0], today);
+
+  // One Tab stop for the whole grid, on the latest session: years of training
+  // would otherwise be hundreds of presses to get past.
+  const latest = cells.reduce((found, c) => (c.sets > 0 ? c.key : found), "");
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const lit = [...event.currentTarget.querySelectorAll("button")];
+    const at = lit.findIndex((el) => el === document.activeElement);
+    const next =
+      event.key === "ArrowLeft" || event.key === "ArrowUp" ? at - 1
+      : event.key === "ArrowRight" || event.key === "ArrowDown" ? at + 1
+      : event.key === "Home" ? 0
+      : event.key === "End" ? lit.length - 1
+      : null;
+    if (at === -1 || next === null) return;
+    event.preventDefault();
+    lit[next]?.focus();
+  }
 
   // Label a column only when its month differs from the column before it.
   const monthLabels = weeks.map((week, i) => {
@@ -57,7 +74,7 @@ export function Heatmap({ cells, weeks, onPick }: Props) {
             ))}
           </div>
 
-          <div className="heat-cols">
+          <div className="heat-cols" role="group" aria-label="Training days. Arrow keys move between them." onKeyDown={onKeyDown}>
             {byWeek.map((column, i) => (
               <div className="heat-col" key={weeks[i]}>
                 <span className="heat-mon" aria-hidden="true">
@@ -74,16 +91,21 @@ export function Heatmap({ cells, weeks, onPick }: Props) {
                     .filter(Boolean)
                     .join(" ");
 
-                  return (
+                  const look = {
+                    className: classes,
+                    style: { background: STEPS[stepFor(cell.sets, max)] },
+                    title: `${label(cell.key)} — ${cell.sets} ${cell.sets === 1 ? "set" : "sets"}`,
+                  };
+                  return lit ? (
                     <button
                       key={row}
-                      className={classes}
-                      style={{ background: STEPS[stepFor(cell.sets, max)] }}
-                      disabled={!lit}
-                      title={`${formatDateShort(cell.key)} — ${cell.sets} ${cell.sets === 1 ? "set" : "sets"}`}
-                      aria-label={`${formatDateShort(cell.key)}, ${lit ? `${cell.sets} sets` : "rest"}`}
-                      onClick={() => lit && onPick?.(cell.key)}
+                      {...look}
+                      tabIndex={cell.key === latest ? 0 : -1}
+                      aria-label={`${label(cell.key)}, ${cell.sets} ${cell.sets === 1 ? "set" : "sets"}`}
+                      onClick={() => onPick?.(cell.key)}
                     />
+                  ) : (
+                    <span key={row} {...look} />
                   );
                 })}
               </div>

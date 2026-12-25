@@ -12,18 +12,7 @@ import {
   unitLabel,
 } from "./food.ts";
 import type { Food, FoodDraft, FoodEntry } from "./food.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 const entry = (over: Partial<FoodEntry>): FoodEntry => ({
   id: "e",
@@ -170,8 +159,3 @@ check(
   (buildFood(draft({ protein: "-10" }), []) as { food: Food }).food.protein,
   0,
 );
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without
-// pulling node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} food test failure(s)`);
