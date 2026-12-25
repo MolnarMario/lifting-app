@@ -85,6 +85,8 @@ export interface StashedEdit {
   edit: number;
   /** An earlier state of the same edit that was being written at the time, and may have been saved. */
   sent?: { edit: number; value: unknown };
+  /** Which data it was made to; see GENERATION. Missing when the database had not been read. */
+  generation?: string | null;
 }
 
 /** Somewhere other than the database to hold edits it refused. */
@@ -169,6 +171,17 @@ export interface MergeResult {
   conflicts: { recordId: string; path: Path; kept: unknown; other: unknown }[];
 }
 
+/**
+ * Changes whenever everything is replaced or cleared. An edit still waiting in
+ * another tab at that point was made to data the user chose to delete, and must
+ * not bring part of it back.
+ */
+export const GENERATION = "meta/generation";
+const generationIn = (record: StoredRecord | undefined) => (typeof record?.value === "string" ? record.value : null);
+
+/** The data was saved, but could not be read back to check it. */
+export class UncheckedError extends Error {}
+
 const kindOf = (id: string) => id.slice(0, id.indexOf("/")) as Kind;
 const keyOf = (id: string) => id.slice(id.indexOf("/") + 1);
 
@@ -223,6 +236,8 @@ export class RecordStore {
   private originals = new Map<string, unknown>();
   /** Shown already, but not written yet. */
   private copy: CopyPlan | null = null;
+  /** Undefined until the database has been read. */
+  private generation: string | null | undefined = undefined;
   /** False until the database has been read. Nothing is written before that. */
   private loaded = false;
   /** Edits left by earlier tabs, held here until they can be checked against the database. */
@@ -272,7 +287,10 @@ export class RecordStore {
     }
     const records = await this.backend.readAll();
 
-    const mine = [...this.entries].filter(([, e]) => e.dirty);
+    const before = this.generation;
+    this.generation = generationIn(records.find((r) => r.id === GENERATION));
+    const current = before === undefined || before === this.generation;
+    const mine = current ? [...this.entries].filter(([, e]) => e.dirty) : [];
     this.entries.clear();
     this.meta.clear();
     this.status = { ...this.status, damaged: [] };
@@ -289,6 +307,23 @@ export class RecordStore {
     this.loaded = true;
     this.rebuildViews();
     this.setStatus({ unopened: false, conflicts: [...this.status.conflicts, ...conflicts] });
+  }
+
+  /** Everything was replaced or cleared from another tab. What was waiting here belonged to the old data. */
+  private async startOver(): Promise<void> {
+    this.entries.clear();
+    this.leftover = [];
+    this.copy = null;
+    this.loaded = false;
+    this.setStatus({ conflicts: [] });
+    try {
+      await this.load();
+    } catch (cause) {
+      this.fail(cause);
+      return;
+    }
+    this.stashDirty();
+    this.refreshStatus();
   }
 
   /** Without the database: what older storage holds, and any edits that were put aside. */
@@ -352,6 +387,26 @@ export class RecordStore {
     return [...this.entries].map(([id, e]) => ({ id, value: e.value })).concat(
       [...this.meta.values()].map(({ id, value }) => ({ id, value })),
     );
+  }
+
+  /**
+   * The records as just read from the database, with whatever this tab has not
+   * saved yet put on top. For a tab that may have missed what others saved.
+   */
+  overlay(fresh: StoredRecord[]): Map<string, unknown> {
+    const saved = new Map(fresh.map((r) => [r.id, r]));
+    const out = new Map(fresh.map((r) => [r.id, r.value]));
+    const pending = this.copy;
+    const copying = pending !== null && saved.get(`meta/${pending.metaKey}`)?.rev === this.meta.get(pending.metaKey)?.rev;
+    if (this.generation !== undefined && this.generation !== generationIn(saved.get(GENERATION))) return out;
+
+    for (const [id, change] of copying ? pending.records : []) {
+      out.set(id, applyCopy(id, readValue(id, saved.get(id)), change));
+    }
+    const value = (id: string) => (out.has(id) ? codecFor(id)!.normalize(out.get(id)) : codecFor(id)!.empty());
+    for (const edit of this.leftover) out.set(edit.id, combine(edit.id, edit.base, edit.value, value(edit.id)));
+    for (const [id, e] of this.entries) if (e.dirty) out.set(id, combine(id, e.base, e.value, value(id)));
+    return out;
   }
 
   /** Exactly what was saved, for the records that could not be read in full. */
@@ -451,12 +506,15 @@ export class RecordStore {
     let written: string[] = [];
     let meta: StoredRecord | undefined;
     let conflicts: Conflict[] = [];
+    let replaced = false;
 
     try {
-      await this.backend.commit(metaId === null ? ids : [...ids, metaId], (latest) => {
+      await this.backend.commit([...ids, GENERATION, ...(metaId === null ? [] : [metaId])], (latest) => {
         // A transaction may be planned again; start clean each time.
         after.clear();
         conflicts = [];
+        replaced = generationIn(latest.get(GENERATION)) !== this.generation;
+        if (replaced) return {};
         const put: StoredRecord[] = [];
         meta = metaId === null ? undefined : latest.get(metaId);
         // Another tab may have copied the same data since. Its copy counts, not a second one.
@@ -491,6 +549,11 @@ export class RecordStore {
       return false;
     }
 
+    if (replaced) {
+      await this.startOver();
+      return this.loaded;
+    }
+
     if (meta) this.meta.set(meta.id.slice(5), meta);
     this.copy = null;
     for (const id of ids) {
@@ -504,7 +567,7 @@ export class RecordStore {
           base,
           rev: record?.rev ?? null,
           seen: record?.seen ?? {},
-          value: untouched ? base : combine(id, before.get(id), now.value, base),
+          value: untouched ? base : combine(id, before.get(id), now.value, base, conflicts),
           dirty: !untouched,
           edit: now?.edit ?? 0,
           taken: {},
@@ -537,6 +600,10 @@ export class RecordStore {
       return;
     }
     const found = new Map(records.map((r) => [r.id, r]));
+    if (found.has(GENERATION) && generationIn(found.get(GENERATION)) !== this.generation) {
+      await this.startOver();
+      return;
+    }
     const conflicts: Conflict[] = [];
 
     for (const record of records) {
@@ -606,9 +673,17 @@ export class RecordStore {
       }),
     );
 
-    await this.verify(incoming);
-    await this.reload(ids);
-    this.options.channel?.post(ids);
+    this.options.channel?.post([...incoming.keys()]);
+    try {
+      await this.verify(incoming);
+    } catch (cause) {
+      // It is in the database, whatever this tab can see of it. Read everything
+      // again as soon as that works.
+      this.loaded = false;
+      this.fail(cause);
+      throw new UncheckedError(this.status.error ?? "");
+    }
+    await this.reload([...incoming.keys()]);
     return { conflicts };
   }
 
@@ -642,6 +717,7 @@ export class RecordStore {
     await this.enqueue(async () => {
       let put: StoredRecord[] = [];
       let changed: string[] = [];
+      const generation = uid();
       // Everything is looked up in the transaction itself: this tab may not have
       // heard yet of a day another one just saved.
       await this.backend.commit("all", (latest) => {
@@ -650,6 +726,7 @@ export class RecordStore {
         put = [...given].map(([id, value]) => ({ id, rev: uid(), value, seen: latest.get(id)?.seen }));
         changed = [...given.keys(), ...remove];
         const extra = old.map(quarantineOf).filter((r) => r !== null);
+        extra.push({ id: GENERATION, rev: uid(), value: generation });
         // Older storage counts as replaced too, or the next start would copy it in.
         if (this.copy) extra.push({ id: `meta/${this.copy.metaKey}`, rev: uid(), value: this.copy.metaValue });
         return { put: [...put, ...extra], remove };
@@ -657,6 +734,7 @@ export class RecordStore {
 
       // Whatever was waiting to be saved belonged to the data just replaced.
       this.entries.clear();
+      if (this.loaded) this.generation = generation;
       this.copy = null;
       this.leftover = [];
       this.failed = false;
@@ -665,7 +743,7 @@ export class RecordStore {
       for (const record of put) this.accept(record);
       this.rebuildViews();
       this.refreshStatus();
-      this.options.channel?.post(changed);
+      this.options.channel?.post([...changed, GENERATION]);
     });
     // Its notes, such as what was already imported, are still to be read.
     if (!this.loaded) await this.flush();
@@ -701,6 +779,7 @@ export class RecordStore {
   private replay(edits: StashedEdit[], conflicts: Conflict[]): void {
     if (edits.length > 0) this.stashed = true;
     for (const edit of edits) {
+      if (edit.generation !== undefined && edit.generation !== this.generation) continue;
       const { normalize } = codecFor(edit.id)!;
       const entry = this.entryOf(edit.id);
       const saved = Math.max(entry.seen[edit.tab] ?? 0, entry.taken[edit.tab] ?? 0);
@@ -727,7 +806,7 @@ export class RecordStore {
         this.stashed = true;
         return;
       }
-      await this.refresh([...new Set(edits.map((e) => e.id))]);
+      await this.refresh([...new Set(edits.map((e) => e.id)), GENERATION]);
       const conflicts: Conflict[] = [];
       this.replay(edits, conflicts);
       for (const { id } of edits) if (this.entries.has(id)) this.show(id);
@@ -744,17 +823,18 @@ export class RecordStore {
     if ([...this.entries.values()].some((e) => e.dirty)) this.stashDirty();
   }
 
-  /** Drops unsaved edits to records that are being cleared, so they cannot bring them back. */
+  /** Drops unsaved edits to records that were just cleared, so they cannot bring them back, here or in other tabs. */
   forget(owns: (id: string) => boolean): void {
     for (const [id, e] of this.entries) if (owns(id)) this.entries.set(id, { ...e, dirty: false });
     this.leftover = this.leftover.filter((e) => !owns(e.id));
     this.stashDirty();
+    this.options.channel?.post([GENERATION]);
   }
 
   private stashDirty(): void {
     const mine = [...this.entries]
       .filter(([, e]) => e.dirty)
-      .map(([id, { base, value, edit, sent }]) => ({ id, base, value, tab: this.tab, edit, sent }));
+      .map(([id, { base, value, edit, sent }]) => ({ id, base, value, tab: this.tab, edit, sent, generation: this.generation }));
     const edits = [...this.leftover, ...mine];
     this.options.stash?.save(edits);
     this.stashed = edits.length > 0;

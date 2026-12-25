@@ -392,15 +392,20 @@ function declaresPer100(line: string): boolean {
 
 const SERVING = /amount per serving|serving size|\b(?:per|1|one) (?:serving|portion)|\b(?:per|pe|la o|o|1) portie|\bportia\b|\bper [\d.,]+ ?(?:g|ml) (?:serving|portion)/;
 
+/** Anything whose amount in grams is its own. */
+const NUTRIENT = [ENERGY, SKIP_ROW, ...ROWS.map((row) => row.pattern), /\bsare\b|\bsalt\b|sodiu/].map((p) => p.source).join("|");
+
 /** Whether the panel is per serving and, when it says, how much one is. */
 function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | null {
   if (!SERVING.test(text)) return null;
   const word = "(?:serving(?: size)?|portion|portie|portia)";
   const amount = "([\\dloi][\\dloi.,]*)\\s*(g|ml)\\b";
-  // "Serving size 2/3 cup (55 g)", "per portie (30 g)", "per 30 g serving".
+  // "Serving size 2/3 cup (55 g)", "per portie (30 g)", "per 30 g serving". An
+  // amount that belongs to a nutrient, as in "per serving Total Fat 3 g" or
+  // "Fat 3 g per serving", is not the serving's.
   const match =
-    new RegExp(`\\b${word}[^\\n]*?${amount}`).exec(text) ??
-    new RegExp(`${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`).exec(text);
+    new RegExp(`\\b${word}(?:(?!${NUTRIENT})[^\\n])*?${amount}`).exec(text) ??
+    new RegExp(`(?:^(?:(?!${NUTRIENT})[^\\n])*?|\\b(?:per|pe|la) |\\()${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`, "m").exec(text);
   const size = match === null ? null : parseNumber(repairDigits(match[1]));
   return { size: size !== null && size > 0 ? size : null, unit: match?.[2] === "ml" ? "ml" : "g" };
 }

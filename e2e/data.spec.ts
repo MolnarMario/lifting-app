@@ -240,3 +240,19 @@ test("the crash screen saves the raw data, and clears nothing it cannot clear fu
   expect(await record(page, `workout/${dayKey()}`)).toBeNull();
   expect(await page.evaluate(() => localStorage.getItem("ironlog.days"))).toBeNull();
 });
+
+test("a tab that fails after another was opened still hands its edits over", async ({ page, context }) => {
+  await openWith(page);
+  const other = await context.newPage();
+  await other.route(/^https?:\/\/(?!localhost)/, (route) => route.abort());
+  await other.goto("/");
+  await tab(other, "Food");
+  await tab(page, "Food");
+  await breakWrites(page, true);
+  await page.getByRole("button", { name: "+250" }).click();
+  await expect(page.getByRole("alert")).toContainText("Not saved yet");
+  await expect(other.locator(".mc-tval").first()).not.toContainText("250");
+  await page.close();
+  await expect(other.locator(".mc-tval").first()).toContainText("250");
+  await expect.poll(async () => (await record(other, `food/${dayKey()}`))?.water).toBe(250);
+});

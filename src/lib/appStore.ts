@@ -72,22 +72,27 @@ function localStash(): Stash {
 
       await hold(own);
       const free = await Promise.all(keys.map(hold));
-      keys.forEach((key, i) => {
-        if (free[i]) inherited.push(key);
-        // Granted when that tab closes. A page being reloaded can still be
-        // letting go of its own when the new one gets here.
-        else {
-          navigator.locks
-            .request(key, () => {
-              const edits = stashedUnder(key);
-              if (edits.length > 0) {
-                inherited.push(key);
-                late(edits);
-              }
-              return new Promise(() => undefined);
-            })
-            .catch(() => undefined);
-        }
+      const watched = new Set([own, ...keys]);
+      // Granted when that tab closes. A page being reloaded can still be letting
+      // go of its own when the new one gets here.
+      const watch = (key: string) => {
+        navigator.locks
+          .request(key, () => {
+            const edits = stashedUnder(key);
+            if (edits.length > 0) {
+              inherited.push(key);
+              late(edits);
+            }
+            return new Promise(() => undefined);
+          })
+          .catch(() => undefined);
+      };
+      keys.forEach((key, i) => (free[i] ? void inherited.push(key) : watch(key)));
+      // A tab that was fine until now has put something aside.
+      window.addEventListener("storage", ({ key, newValue }) => {
+        if (key === null || newValue === null || !key.startsWith(STASH_PREFIX) || watched.has(key)) return;
+        watched.add(key);
+        watch(key);
       });
       return inherited.flatMap(stashedUnder);
     },
@@ -128,6 +133,11 @@ export async function openAppStore(): Promise<void> {
   });
   store = opened;
 
+  // Coming back to a page the browser had put away: its lock is gone, and its
+  // unsaved edits may be another tab's by now.
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) window.location.reload();
+  });
   window.addEventListener("pagehide", () => opened.stashPending());
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") opened.stashPending();

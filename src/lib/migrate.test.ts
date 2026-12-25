@@ -1,4 +1,4 @@
-import { migrationAvailable, planCopyForward, runMigration } from "./migrate.ts";
+import { migrationAvailable, noteHandled, OLD_KEYS, planCopyForward, runMigration } from "./migrate.ts";
 import { MemoryBackend, RecordStore } from "./records.ts";
 import type { DayLog } from "./types.ts";
 import type { FoodDay, FoodGoals } from "./food.ts";
@@ -181,6 +181,15 @@ const LEGACY: Saved = {
   await store.flush();
   backend.full = false;
   check("and is copied once there is room", [await store.flush(), (backend.records.get("workout/2026-10-01")?.value as DayLog | undefined)?.sets.length, store.view("workout")["2026-10-01"].rating], [true, 1, 3]);
+}
+
+{
+  // Workouts cleared before the copy ever went through.
+  const saved: Saved = { "ironlog.days": { "2026-10-01": NEW_DAY }, "ironlog.maxes": { squat: 180, bench: null, deadlift: null } };
+  const backend = new MemoryBackend();
+  await backend.commit("all", (latest) => ({ put: [noteHandled(latest, OLD_KEYS.workouts, reader(saved))] }));
+  const { store } = await start(saved, backend);
+  check("cleared workouts stay cleared, the rest is still copied", [Object.keys(store.view("workout")), store.view("doc").maxes.squat], [[], 180]);
 }
 
 // --- the original build's data, imported when asked ----------------------------

@@ -1,5 +1,5 @@
 import { fillIn, merge3, setAt } from "./merge.ts";
-import { MemoryBackend, RecordStore } from "./records.ts";
+import { MemoryBackend, RecordStore, UncheckedError } from "./records.ts";
 import type { Channel, Stash, StashedEdit } from "./records.ts";
 import type { DayLog, Exercise, SetEntry } from "./types.ts";
 import type { Food, FoodDay, FoodGoals } from "./food.ts";
@@ -368,4 +368,72 @@ function shelf() {
   backend.full = true;
   const failed = await store.replaceAll([]).then(() => false, () => true);
   check("a failed replace changes nothing", [failed, Object.keys(store.view("workout"))], [true, ["2026-10-05"]]);
+}
+
+{
+  // Replaced while another tab, and one already closed, still had edits to save.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const join = hub();
+  const closed = await RecordStore.open(backend, { stash: between.join() });
+  const waiting = await RecordStore.open(backend, { stash: between.join(), channel: join() });
+  backend.full = true;
+  drink(closed);
+  drink(waiting);
+  await settle();
+  backend.full = false;
+  const store = await RecordStore.open(backend, { channel: join() });
+  await store.replaceAll([{ id: "workout/2026-10-05", value: { sets: [set("z")] } }]);
+  await settle();
+  between.close("t1");
+  await waiting.flush();
+  const later = await RecordStore.open(backend, { stash: between.join() });
+  await later.flush();
+  check("edits made to what was replaced do not come back", [
+    Object.keys(waiting.view("food")), Object.keys(later.view("food")), Object.keys(later.view("workout")), waiting.getStatus().unsaved,
+  ], [[], [], ["2026-10-05"], []]);
+  drink(waiting);
+  await waiting.flush();
+  check("edits made after it are saved", water(await RecordStore.open(backend)), 250);
+}
+
+{
+  // Two tabs that never hear from each other, so each only sees the database.
+  const backend = new MemoryBackend();
+  const note = (s: RecordStore, notes: string) => s.update<DayLog>(`workout/${DAY}`, (d) => ({ ...d, notes }));
+  const one = await RecordStore.open(backend);
+  const two = await RecordStore.open(backend);
+  note(two, "theirs");
+  await two.flush();
+  one.update<DayLog>(`workout/${DAY}`, (d) => ({ ...d, rating: 4 }));
+  const writing = one.flush();
+  await Promise.resolve();
+  await Promise.resolve();
+  note(one, "mine");
+  await writing;
+  check("a clash with something typed during a save is reported", [
+    workout(one, DAY).notes, workout(one, DAY).rating, one.getStatus().conflicts.map((c) => [c.path, c.other]),
+  ], ["mine", 4, [[["notes"], "theirs"]]]);
+
+  drink(two);
+  await two.flush();
+  note(two, "newer");
+  await two.flush();
+  backend.full = true;
+  drink(one, 100);
+  await one.flush();
+  const rescued = one.overlay(await backend.readAll());
+  check("a rescue takes what others saved, plus what is unsaved here", [
+    (rescued.get(`workout/${DAY}`) as DayLog).notes, (rescued.get(`food/${DAY}`) as FoodDay).water,
+  ], ["newer", 350]);
+}
+
+{
+  const backend = new MemoryBackend();
+  const store = await RecordStore.open(backend);
+  backend.read = () => Promise.reject(new Error("gone"));
+  const cause = await store.mergeIn([{ id: `workout/${DAY}`, value: { sets: [set("a")] } }]).catch((e: unknown) => e);
+  check("a restore that cannot be checked is not called a failed one", [cause instanceof UncheckedError, backend.records.has(`workout/${DAY}`)], [true, true]);
+  await store.flush();
+  check("and shows once the database reads again", [workout(store, DAY).sets.length, store.getStatus().error], [1, null]);
 }

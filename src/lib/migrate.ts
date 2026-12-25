@@ -4,9 +4,9 @@ import { emptyReadiness, READINESS_KEYS } from "./types.ts";
 import type { DayLog, Exercise, IntensityType, Maxes, SetEntry, Stance, Unit } from "./types.ts";
 import type { Food, FoodDay, FoodEntry, FoodGoals, QtyUnit } from "./food.ts";
 import { emptyGoals } from "./food.ts";
-import { roundKg, slugify, toKg } from "./format.ts";
+import { roundKg, slugify, toKg, uid } from "./format.ts";
 import { finite, isObject, normalizeExercises, normalizeIds, withStableIds } from "./normalize.ts";
-import type { CopyPlan, RecordStore } from "./records.ts";
+import type { CopyPlan, RecordStore, StoredRecord } from "./records.ts";
 import { describeChange } from "./describe.ts";
 
 /**
@@ -505,6 +505,29 @@ export function planCopyForward(
   }
   const metaValue: Copied = { signature, source };
   return { plan: { records, metaKey: COPIED, metaValue }, damaged: now.damaged };
+}
+
+/** The previous release's keys behind each part of the log that can be cleared on its own. */
+export const OLD_KEYS = {
+  workouts: ["ironlog.days"],
+  food: ["ironlog.food.v1"],
+  exercises: ["ironlog.custom", "ironlog.removed", "ironlog.maxes"],
+} as const;
+
+/**
+ * The note of what was copied, saying these keys are dealt with as they stand.
+ * Without it, clearing data that had yet to be copied would bring it back on the
+ * next start. Whatever else was not copied yet still will be.
+ */
+export function noteHandled(latest: Map<string, StoredRecord>, keys: readonly string[], read: ReadRaw = readLocal): StoredRecord {
+  const id = `meta/${COPIED}`;
+  const source = { ...(latest.get(id)?.value as Copied | undefined)?.source };
+  for (const key of keys) {
+    const raw = read(key);
+    if (raw !== null) source[key] = raw;
+  }
+  const value: Copied = { signature: "", source };
+  return { id, rev: uid(), value };
 }
 
 /** The previous release deleted definitions outright. Here that means archived, so old sets keep their name. */

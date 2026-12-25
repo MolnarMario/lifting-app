@@ -81,6 +81,19 @@ check("a reference intake under the calories is left out", [
 check("nor does it stand in for calories that were not read", parseLabel("Protein 5g\nReference intake 2000 kcal").found.kcal, false);
 check("a calorie row cut before its unit still carries on", macros("Calorii 1966\nkJ / 469 kcal\nProteine 6 g")[0], 469);
 
+// --- a nutrient's grams are not the serving's --------------------------------
+
+const servingOf = (text: string) => [parseLabel(text).basis, parseLabel(text).servingSize];
+check("a joined header and row leave the serving size unknown", [
+  servingOf("Amount per serving Calories 120 Total Fat 3 g"),
+  servingOf("Amount per serving\nCalories 120\nTotal Fat 3 g per serving"),
+], [["serving", null], ["serving", null]]);
+check("a serving size on a joined line is still read", [
+  servingOf("Serving size 2/3 cup (55 g) Amount per serving Calories 230 Total Fat 8 g"),
+  servingOf("Calories per 30 g serving 120\nTotal Fat 3 g"),
+  servingOf("Nutrition per 30 g serving\nCalories 120"),
+], [["serving", 55], ["serving", 30], ["serving", 30]]);
+
 // --- two columns: per 100 g and per portion ----------------------------------
 
 const twoColumn = `

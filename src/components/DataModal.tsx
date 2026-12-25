@@ -5,6 +5,7 @@ import { ConfirmButton } from "./ConfirmButton";
 import { appStore } from "../lib/appStore";
 import { buildBackup, download, readBackup } from "../lib/backup";
 import type { ReadBackup } from "../lib/backup";
+import { UncheckedError } from "../lib/records";
 import { restoreOriginals } from "../lib/migrate";
 
 interface Props {
@@ -62,6 +63,13 @@ export function DataModal({ onClose }: Props) {
       // log itself is already back, so a failure here is not worth an alarm.
       await restoreOriginals(appStore(), file.originals, file.meta).catch(() => undefined);
     } catch (cause) {
+      if (cause instanceof UncheckedError) {
+        setLoaded(null);
+        setMessage(
+          `The backup was saved here, but could not be read back to check it (${cause.message}). Reload the page to see what is there. Restoring it again is safe.`,
+        );
+        return;
+      }
       setMessage(`The backup could not be saved here (${cause instanceof Error ? cause.message : String(cause)}). Nothing was changed.`);
     } finally {
       setBusy(false);

@@ -1,7 +1,10 @@
 import { IdbBackend } from "./idb.ts";
 import { appStore, stashedUnder, STASH_PREFIX } from "./appStore.ts";
 import { buildBackup, download } from "./backup.ts";
-import { quarantineOf } from "./records.ts";
+import { GENERATION, quarantineOf } from "./records.ts";
+import type { StoredRecord } from "./records.ts";
+import { noteHandled, OLD_KEYS } from "./migrate.ts";
+import { uid } from "./format.ts";
 
 /**
  * Getting data out, and clearing it, when the app itself will not run. Works on
@@ -24,7 +27,7 @@ export type Section = keyof typeof SECTIONS;
 
 /** Saves everything to a file, including edits that were never written. False when the database could not be read. */
 export async function rescueToFile(): Promise<boolean> {
-  const records = new Map<string, unknown>();
+  const fresh: StoredRecord[] = [];
   const unreadable = new Map<string, unknown>();
   let complete = true;
   try {
@@ -32,14 +35,19 @@ export async function rescueToFile(): Promise<boolean> {
       const original = quarantineOf(record);
       if (original) unreadable.set(original.id, original.value);
       if (record.id.startsWith("quarantine/")) unreadable.set(record.id, record.value);
-      else records.set(record.id, record.value);
+      else fresh.push(record);
     }
   } catch {
     // The old keys, which every backup includes, may still have it.
     complete = false;
   }
+  let records = new Map(fresh.map((r) => [r.id, r.value]));
   try {
-    for (const { id, value } of appStore().snapshot()) records.set(id, value);
+    // This tab may have missed what another one saved, so what was just read
+    // counts, with only the unsaved edits from here on top.
+    records = complete
+      ? appStore().overlay(fresh)
+      : new Map(appStore().snapshot().map((r) => [r.id, r.value]));
     for (const { id, value } of appStore().unreadable()) unreadable.set(id, value);
   } catch {
     // Never opened; the raw records are what there is.
@@ -53,9 +61,13 @@ export async function rescueToFile(): Promise<boolean> {
  * Clears the database first. Only once that has worked do the copies outside it
  * go, since until then they may be the only ones.
  */
-async function clear(owns: (id: string) => boolean, clearLocal: () => void): Promise<void> {
+async function clear(
+  owns: (id: string) => boolean,
+  note: (latest: Map<string, StoredRecord>) => StoredRecord,
+  clearLocal: () => void,
+): Promise<void> {
   try {
-    await new IdbBackend().commit("all", (latest) => ({ remove: [...latest.keys()].filter(owns) }));
+    await new IdbBackend().commit("all", (latest) => ({ remove: [...latest.keys()].filter(owns), put: [note(latest)] }));
   } catch (cause) {
     throw new Error(`Nothing was cleared: ${String(cause)}`);
   }
@@ -73,7 +85,7 @@ async function clear(owns: (id: string) => boolean, clearLocal: () => void): Pro
 
 export function clearSection(section: Section): Promise<void> {
   const { owns } = SECTIONS[section];
-  return clear(owns, () => {
+  return clear(owns, (latest) => noteHandled(latest, OLD_KEYS[section]), () => {
     // Unsaved edits would otherwise bring the same data back on reload.
     for (const key of localKeys(STASH_PREFIX)) {
       const edits = stashedUnder(key).filter((e) => !owns(e.id));
@@ -86,6 +98,7 @@ export function clearSection(section: Section): Promise<void> {
 export function clearEverything(): Promise<void> {
   return clear(
     () => true,
+    () => ({ id: GENERATION, rev: uid(), value: uid() }),
     () => {
       for (const key of [...localKeys("ironlog."), ...localKeys(STASH_PREFIX)]) window.localStorage.removeItem(key);
     },
