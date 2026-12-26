@@ -309,3 +309,21 @@ test("a restored backup offers the old data it carried, without a reload", async
   await expect(busy.getByText(/still only in the file/)).toBeVisible();
   await context.close();
 });
+
+test("picking another backup file puts the first one away", async ({ page }) => {
+  await openWith(page);
+  await page.getByRole("button", { name: "Backup and restore" }).click();
+  const backup = (name: string, text: string) => ({ name, mimeType: "application/json", buffer: Buffer.from(text) });
+  const input = page.locator('input[type="file"]');
+  await input.setInputFiles(backup("good.json", JSON.stringify({ app: "ironlog", format: 1, savedAt: "", records: [] })));
+  const replace = page.getByRole("button", { name: "Replace everything here" });
+  await expect(replace).toBeVisible();
+
+  await page.evaluate(() => {
+    File.prototype.text = () => new Promise((_, reject) => setTimeout(() => reject(new Error("gone")), 1500));
+  });
+  await input.setInputFiles(backup("bad.json", "{}"));
+  await expect(replace).toHaveCount(0, { timeout: 1000 });
+  await expect(page.getByText("That file could not be read (gone).")).toBeVisible();
+  await expect(replace).toHaveCount(0);
+});

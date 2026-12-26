@@ -111,3 +111,16 @@ test("clicking a grouped best opens the session that set it", async ({ page }) =
   await chart.locator(".chart-hit").click({ position: top });
   await expect(page.getByRole("dialog").or(page.locator("table.log").first()).first()).toContainText("200");
 });
+
+test("clicking a grouped weight opens a day with a weigh-in", async ({ page }) => {
+  await page.setViewportSize({ width: 380, height: 900 });
+  // One weigh-in every twenty days. The trend has a value on all of them.
+  const days = Object.fromEntries(Array.from({ length: 700 }, (_, i) => [dayKey(-i), { entries: [], water: 250, bw: i % 20 === 10 ? 80 : null, cans: 0 }]));
+  await openWith(page, { "ironlog.food.v1": { foods: [], days, goal: {}, removedFoods: [] }, "ironlog.trends.range": "all" });
+  await tab(page, "Food");
+  await tab(page, "Trends");
+  const chart = page.locator(".card", { hasText: "Trending" }).locator(".chart-wrap").first();
+  const dots = await chart.locator(".chart-dot").evaluateAll((all) => all.map((d) => ({ x: Number(d.getAttribute("cx")), y: Number(d.getAttribute("cy")) })));
+  await chart.locator(".chart-hit").click({ position: dots[Math.floor(dots.length / 2)] });
+  await expect(page.getByLabel(/bodyweight/i).first()).toHaveValue("80");
+});

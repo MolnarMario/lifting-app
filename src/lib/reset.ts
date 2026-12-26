@@ -44,7 +44,8 @@ export async function saveBackup(): Promise<boolean> {
     records = complete
       ? appStore().overlay(fresh)
       : new Map(appStore().snapshot().map((r) => [r.id, r.value]));
-    for (const { id, value } of appStore().unreadable()) unreadable.set(id, value);
+    // Only when the database could not say: this tab may remember some that were cleared since.
+    if (!complete) for (const { id, value } of appStore().unreadable()) unreadable.set(id, value);
   } catch {
     // Never opened; the raw records are what there is.
   }

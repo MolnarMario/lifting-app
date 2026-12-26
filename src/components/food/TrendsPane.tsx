@@ -243,6 +243,7 @@ export function TrendsPane({ days, goals, unit, today, onOpenDay, onOpenGoals }:
             {
               label: "Trend",
               color: VIZ[1],
+              derived: true,
               data: bwTrend.map((v) => (v === null ? null : fromKg(v, unit))),
             },
           ]}

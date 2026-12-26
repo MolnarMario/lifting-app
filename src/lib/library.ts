@@ -1,6 +1,7 @@
 import { DEFAULT_EXERCISES } from "../data/exercises.ts";
 import { slugify, uid } from "./format.ts";
 import type { DayLog, Exercise, SetEntry } from "./types.ts";
+import type { Food, FoodDay } from "./food.ts";
 
 export interface Library {
   /** What the pickers offer. */
@@ -42,6 +43,51 @@ export function exerciseOf(id: string, catalog: Exercise[]): Exercise {
 
 const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
+interface Named {
+  id: string;
+  name: string;
+}
+
+/** New ids for things arriving under an id that is something else here, or that are here under another one. */
+function renames(arriving: Named[], here: Named[], taken: Set<string>, stranger = (_id: string) => false) {
+  const renamed = new Map<string, string>();
+  for (const item of arriving) {
+    const holder = here.find((e) => e.id === item.id);
+    if (holder && sameName(holder.name, item.name)) continue;
+    let id = here.find((e) => sameName(e.name, item.name))?.id;
+    if (id === undefined && !holder && !stranger(item.id)) continue;
+    while (id === undefined) {
+      const free = `${item.id}-${uid().slice(0, 6)}`;
+      if (!taken.has(free)) id = free;
+    }
+    taken.add(id);
+    renamed.set(item.id, id);
+  }
+  return renamed;
+}
+
+/** The list under its new ids, each only once. */
+function withIds<T extends Named>(items: T[], renamed: Map<string, string>): T[] {
+  const moved = items.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id }));
+  return moved.filter((e, i) => moved.findIndex((other) => other.id === e.id) === i);
+}
+
+/** The same for the pantry, whose ids come from names too. */
+export function separateFoods(records: Map<string, unknown>, here: Food[]): Map<string, unknown> {
+  const arriving = (records.get("doc/foods") ?? []) as Food[];
+  const renamed = renames(arriving, here, new Set([...here, ...arriving].map((f) => f.id)));
+  if (renamed.size === 0) return records;
+
+  const out = new Map(records);
+  out.set("doc/foods", withIds(arriving, renamed));
+  for (const [id, value] of records) {
+    if (!id.startsWith("food/")) continue;
+    const day = value as FoodDay;
+    out.set(id, { ...day, entries: day.entries.map((e) => ({ ...e, foodId: renamed.get(e.foodId) ?? e.foodId })) });
+  }
+  return out;
+}
+
 /**
  * Records arriving from elsewhere, rewritten so every set stays with its own
  * exercise. The name decides which that is: one id can stand for two exercises
@@ -68,19 +114,8 @@ export function separateExercises(
   for (const e of here) strangers.delete(e.id);
   for (const s of logged) if (arrivingSets.get(s.id) === s.exerciseId) strangers.delete(s.exerciseId);
 
-  const renamed = new Map<string, string>();
-  for (const exercise of arriving) {
-    const holder = here.find((e) => e.id === exercise.id);
-    if (holder && sameName(holder.name, exercise.name)) continue;
-    let id = here.find((e) => sameName(e.name, exercise.name))?.id;
-    if (id === undefined && !holder && !strangers.has(exercise.id)) continue;
-    while (id === undefined) {
-      const free = `${exercise.id}-${uid().slice(0, 6)}`;
-      if (!taken.has(free)) id = free;
-    }
-    taken.add(id);
-    renamed.set(exercise.id, id);
-  }
+  const renamed = renames(arriving, here, taken, (id) => strangers.has(id));
+
   // The other way round: arriving sets whose exercise was deleted there, under an
   // id that means something else here.
   const known = new Set([...DEFAULT_EXERCISES, ...arriving].map((e) => e.id));
@@ -111,8 +146,7 @@ export function separateExercises(
     return { ...s, exerciseId: renamed.get(s.exerciseId) ?? s.exerciseId, ...(measure ? { measure } : {}) };
   };
   const out = new Map(records);
-  const exercises = arriving.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id }));
-  if (exercises.length > 0) out.set("doc/exercises", exercises.filter((e, i) => exercises.findIndex((other) => other.id === e.id) === i));
+  if (arriving.length > 0) out.set("doc/exercises", withIds(arriving, renamed));
   for (const [id, value] of records) {
     if (!id.startsWith("workout/")) continue;
     const day = value as DayLog;

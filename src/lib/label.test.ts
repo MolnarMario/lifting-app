@@ -107,10 +107,12 @@ check("a claim that only looks like a serving size is left for the user", [
   "Amount per serving\nCalories 120\nOmega 3 1 g per serving",
   "Amount per serving\nCalories 120\nCreatine per serving 5 g",
   "Amount per serving\nCalories 120\nTotal Fat\n3 g per serving",
-].map(servingOf), Array(4).fill(["serving", null]));
+  "Per serving 5 g of protein\nCalories 150",
+  "Per serving 5 g creatine\nCalories 150",
+].map(servingOf), Array(6).fill(["serving", null]));
 check("the usual ways to state one still work", [
-  "per portie (30 g)", "Valori medii pe portie de 30 g", "1 portie = 30 g", "Nutrition per 30 g portion", "Serving size: 1 scoop (30 g)",
-].map((line) => servingOf(`${line}\nCalories 120`)), Array(5).fill(["serving", 30]));
+  "per portie (30 g)", "Valori medii pe portie de 30 g", "1 portie = 30 g", "Nutrition per 30 g portion", "Serving size: 1 scoop (30 g)", "per serving 30 g Calories 120",
+].map((line) => servingOf(`${line}\nCalories 120`)), Array(6).fill(["serving", 30]));
 check("letters in a food's name are not an amount", [
   servingOf("Serving size 1 fig (40 g)\nCalories 30"), servingOf("Serving size 1 oil g\nCalories 30"),
 ], [["serving", 40], ["serving", null]]);

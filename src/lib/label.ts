@@ -413,11 +413,13 @@ function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | nu
   // line may hold nothing but heading words before it. "Omega 3 1 g per serving"
   // is that nutrient's.
   const head = "(?:[^a-z\\n]|\\b(?:amount|per|pe|la|of?|in|one|about|for|pentru|and|si|nutrition\\w*|nutritional\\w*|facts|information|informatii|declaratie|valo\\w*|values?|medii|average|typical|calori\\w*|energ\\w*|kcal|kj|servings|portii|container|g|ml)\\b)*?";
+  // Nor may it go on to say what the amount is of: "Per serving 5 g of protein".
+  const end = "(?=\\s*(?:$|[^a-z\\s(]|(?:amount|per|servings|nutrition|typical|average|valo|calori|energ|kcal|kj)))";
   const match =
     // "Serving size 2/3 cup (55 g)", before anything else: "4 servings per container (120 g)" may come first.
     first(`\\bserving size\\b(?:(?!${NUTRIENT})[^\\n])*?${amount}`) ??
     // "per portie (30 g)", "Calories per serving (30 g)"
-    first(`^${head}\\b${word}(?:[^a-z\\n]|\\b(?:de|is|about|cca)\\b)*?${amount}`) ??
+    first(`^${head}\\b${word}(?:[^a-z\\n]|\\b(?:de|is|about|cca)\\b)*?${amount}${end}`) ??
     // "per 30 g serving"
     first(`^${head}${amount}\\s*${word}`);
   const size = match === null ? null : parseNumber(repairDigits(match[1]));

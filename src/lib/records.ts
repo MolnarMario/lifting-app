@@ -2,9 +2,9 @@ import { codecFor, isObject } from "./normalize.ts";
 import type { DocKey, DocTypes } from "./normalize.ts";
 import { fillIn, getAt, merge3, same, setAt } from "./merge.ts";
 import type { Path } from "./merge.ts";
-import { separateExercises } from "./library.ts";
+import { separateExercises, separateFoods } from "./library.ts";
 import type { DayLog, Exercise } from "./types.ts";
-import type { FoodDay } from "./food.ts";
+import type { Food, FoodDay } from "./food.ts";
 import { uid } from "./format.ts";
 
 /**
@@ -344,6 +344,7 @@ export class RecordStore {
     const mine = [...this.entries].filter(([id, e]) => e.dirty && kept(id));
     this.entries.clear();
     this.meta.clear();
+    this.originals.clear();
     this.status = { ...this.status, damaged: [] };
     for (const record of records) this.accept(record);
     this.planCopy();
@@ -356,6 +357,9 @@ export class RecordStore {
       this.entries.set(id, { ...now, ...moved, inherited: [...now.inherited, ...moved.inherited] });
     }
     this.loaded = true;
+    // What was taken over is this tab's to hold now. Whatever of it had been
+    // saved already goes for good: the record only remembers that for so long.
+    if (this.stashed) this.stashDirty();
     this.rebuildViews();
     this.setStatus({
       unopened: false,
@@ -720,7 +724,7 @@ export class RecordStore {
         const put: StoredRecord[] = [];
         const days = [...latest.values()].filter((r) => r.id.startsWith("workout/") && codecFor(r.id) !== null);
         incoming = separateExercises(
-          given,
+          separateFoods(given, readValue("doc/foods", latest.get("doc/foods")) as Food[]),
           readValue("doc/exercises", latest.get("doc/exercises")) as Exercise[],
           days.flatMap((r) => (readValue(r.id, r) as DayLog).sets),
         );
@@ -874,6 +878,7 @@ export class RecordStore {
       await this.refresh([...new Set(edits.map((e) => e.id)), GENERATION]);
       const conflicts: Conflict[] = [];
       this.replay(edits, conflicts);
+      this.stashDirty();
       for (const { id } of edits) if (this.entries.has(id)) this.show(id);
       if (conflicts.length > 0) this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
     });

@@ -358,6 +358,8 @@ const LEGACY: Saved = {
   check("a skipped pantry is offered too", migrationAvailable(quiet.store, quiet.read), true);
   await runMigration(quiet.store, quiet.read);
   check("and arrives", [quiet.store.view("doc").foods.map((f) => f.name), quiet.store.view("doc").goals.protein, quiet.store.view("doc").goals.kcal], [["Kefir"], 180, 2000]);
+  const sameGoal = await start({ ...after, "macroJournal.v1": pantry, "ironlog.food.v1": { foods: [], days: {}, goal: { protein: 180 }, removedFoods: [] } });
+  check("a target that happens to match does not hide a pantry", migrationAvailable(sameGoal.store, sameGoal.read), true);
   const had = await start({ ...after, "macroJournal.v1": pantry, "ironlog.food.v1": { foods: pantry.foods, days: {}, goal: {}, removedFoods: [] } });
   check("but not when it came across", migrationAvailable(had.store, had.read), false);
 

@@ -96,3 +96,21 @@ test("editing a set keeps recorded gear the form does not offer", async ({ page 
   await page.getByRole("button", { name: /^Save/ }).click();
   await expect.poll(async () => (await record(page, `workout/${TODAY}`)).sets[0]).toMatchObject({ weight: 125, straps: true, stance: "sumo", kneeGear: "Wraps" });
 });
+
+test("switching exercise and back never turns reps into seconds", async ({ page }) => {
+  // Held for time, though its exercise counts reps.
+  await openWith(page, { "ironlog.days": { [TODAY]: workout(set({ id: "a", weight: 20, reps: 60, measure: "seconds" })) } });
+  await page.getByRole("button", { name: /^Edit set/ }).click();
+  const count = page.getByLabel(/^(Reps|Seconds held)$/).last();
+  await expect(count).toHaveValue("60");
+  const choose = async (from: RegExp, name: string) => {
+    await page.getByRole("button", { name: from }).last().click();
+    await page.getByLabel("Search exercises").fill(name);
+    await page.getByRole("dialog").getByText(name, { exact: true }).click();
+  };
+  await choose(/Squat/, "Pull-Up");
+  await expect(count).toHaveValue("");
+  await count.fill("8");
+  await choose(/Pull-Up/, "Squat");
+  await expect(count).toHaveValue("");
+});

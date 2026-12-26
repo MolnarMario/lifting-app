@@ -103,7 +103,9 @@ export function SetLogger({
   const exercise =
     (ownExercise ? catalog : library).find((e) => e.id === exerciseId) ?? (ownExercise ? standIn(editing) : null);
   // What the set recorded beats what the exercise says now.
-  const timed = (ownExercise && editing.measure ? editing.measure === "seconds" : exercise?.timed) ?? false;
+  const isTimed = (e: Exercise | null) =>
+    (editing?.measure && editing.exerciseId === e?.id ? editing.measure === "seconds" : e?.timed) ?? false;
+  const timed = isTimed(exercise);
 
   const weightNum = Number(weight);
   const repsNum = Number(reps);
@@ -174,7 +176,7 @@ export function SetLogger({
 
   function pick(next: Exercise) {
     // 60 seconds is not 60 reps.
-    if ((next.timed ?? false) !== timed && exercise !== null && reps.trim() !== "") {
+    if (isTimed(next) !== timed && exercise !== null && reps.trim() !== "") {
       setReps("");
       setRecount(true);
     }

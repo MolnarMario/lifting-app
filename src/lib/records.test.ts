@@ -637,3 +637,44 @@ function shelf() {
     damaged("doc/exercises", [{ id: "x", name: "X", group: "Other", isCustom: false, straps: true }]),
   ]), [false, false, false, false]);
 }
+
+{
+  const food = (id: string, name: string, kcal: number): Food => ({ id, name, cat: "Other", type: "solid", kcal, fat: 0, carbs: 0, fiber: 0, protein: 0 });
+  const eaten = (id: string, foodId: string) => ({ id, foodId, name: "Shake", type: "solid" as const, qty: 100, unit: "g" as const, kcal: 1, fat: 0, carbs: 0, fiber: 0, protein: 0 });
+  const store = await RecordStore.open(new MemoryBackend());
+  store.update<Food[]>("doc/foods", () => [food("cf-shake-banana", "Shake + banana", 90)]);
+  const backup = [
+    { id: "doc/foods", value: [food("cf-shake-banana", "Shake - banana", 60)] },
+    { id: `food/${DAY}`, value: { entries: [eaten("e", "cf-shake-banana")], water: 0, bw: null, cans: 0 } },
+  ];
+  const { conflicts } = await store.mergeIn(backup);
+  await store.mergeIn(backup);
+  const { foods } = store.view("doc");
+  check("two foods whose names shorten alike both survive a restore", [
+    conflicts.length, foods.map((f) => f.kcal).sort(), foods.find((f) => f.id === store.view("food")[DAY].entries[0].foodId)?.kcal,
+  ], [0, [60, 90], 60]);
+}
+
+{
+  // Saved as the tab closed, so there is nothing left to write.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const one = await RecordStore.open(backend, { stash: between.join() });
+  drink(one);
+  one.stashPending();
+  const left = structuredClone(between.kept.get("t1")!);
+  await one.flush();
+  between.kept.set("t1", left);
+  between.close("t1");
+  await RecordStore.open(backend, { stash: between.join() });
+  check("a leftover that was saved is cleaned up at once", between.kept.size, 0);
+}
+
+{
+  const backend = new MemoryBackend();
+  backend.records.set(`workout/${DAY}`, { id: `workout/${DAY}`, rev: "r1", value: { sets: [{ weight: 1 }] } });
+  const store = await RecordStore.open(backend);
+  await backend.commit("all", (latest) => ({ remove: [...latest.keys()], put: [newGeneration(undefined)] }));
+  await store.reload([GENERATION]);
+  check("what was cleared elsewhere is not kept for a backup", [store.unreadable(), store.getStatus().damaged], [[], []]);
+}

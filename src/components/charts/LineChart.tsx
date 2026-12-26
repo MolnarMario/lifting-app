@@ -13,6 +13,8 @@ export interface LineSeries {
   dots?: boolean;
   /** Draw the line dashed — used for smoothed or estimated series. */
   dashed?: boolean;
+  /** Worked out from the others, with values on days nothing was logged. Never what a click opens. */
+  derived?: boolean;
   /** Suppress the line and draw only the markers. */
   dotsOnly?: boolean;
   width?: number;
@@ -168,7 +170,7 @@ export function LineChart({
         if (series.some((s, si) => s.data[i] !== null && s.data[i] === drawn[si][g])) return i;
       }
     }
-    for (let i = groups[g].end; i > groups[g].start; i--) if (series.some((s) => s.data[i] !== null)) return i;
+    for (let i = groups[g].end; i > groups[g].start; i--) if (series.some((s) => !s.derived && s.data[i] !== null)) return i;
     return groups[g].start;
   }
 

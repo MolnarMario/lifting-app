@@ -696,15 +696,14 @@ function foodWasSkipped(store: RecordStore, food: LegacyFood): boolean {
       return now && ((day.water > 0 && now.water === day.water) || (day.bw !== null && now.bw === day.bw));
     });
   }
-  // Only a pantry or goals: skipped if none of it is here.
+  // Only a pantry, or goals. The pantry decides if there is one: the same target
+  // in both proves nothing.
   const { foods, removedFoods, goals } = store.view("doc");
+  if (plan.foods.length + plan.removedFoods.length > 0) {
+    return !plan.foods.some((f) => foods.some((n) => n.id === f.id)) && !plan.removedFoods.some((id) => removedFoods.includes(id));
+  }
   const targets = (Object.keys(plan.goal) as (keyof FoodGoals)[]).filter((key) => plan.goal[key] !== null);
-  return (
-    plan.foods.length + plan.removedFoods.length + targets.length > 0 &&
-    !plan.foods.some((f) => foods.some((n) => n.id === f.id)) &&
-    !plan.removedFoods.some((id) => removedFoods.includes(id)) &&
-    !targets.some((key) => goals[key] === plan.goal[key])
-  );
+  return targets.length > 0 && !targets.some((key) => goals[key] === plan.goal[key]);
 }
 
 /** True when the original build left data here that has not been imported. */

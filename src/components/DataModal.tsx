@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Download, Upload, X } from "lucide-react";
 import { Modal } from "./Modal";
 import { BackupButton } from "./BackupButton";
@@ -33,11 +33,21 @@ export function DataModal({ onClose }: Props) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const picked = useRef(0);
+
   async function load(file: File) {
+    // The file before this one must not stay ready to restore, not even while
+    // this one is being read.
+    const turn = ++picked.current;
+    setLoaded(null);
     setMessage("");
-    const result = readBackup(await file.text());
-    setLoaded(result.ok ? result : null);
-    if (!result.ok) setMessage(result.error);
+    const result = await file.text().then(readBackup, (cause: unknown): ReadBackup => ({
+      ok: false,
+      error: `That file could not be read (${cause instanceof Error ? cause.message : String(cause)}).`,
+    }));
+    if (turn !== picked.current) return;
+    if (result.ok) setLoaded(result);
+    else setMessage(result.error);
   }
 
   async function restore(file: Loaded, mode: "add" | "replace") {
@@ -104,6 +114,7 @@ export function DataModal({ onClose }: Props) {
               <input
                 type="file"
                 accept="application/json,.json"
+                disabled={busy}
                 onChange={(event) => {
                   const file = event.target.files?.[0];
                   // Cleared so picking the same file again still counts as a change.
