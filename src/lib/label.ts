@@ -254,6 +254,8 @@ const KJ_TOKEN = /([\dloi][\dloi.,]*)\s*k\s*j\b/g;
 function collect(line: string, pattern: RegExp): number[] {
   const values: number[] = [];
   for (const match of line.matchAll(pattern)) {
+    // The "i" ending "valori kcal" is not a one.
+    if (!/\d/.test(match[1])) continue;
     const value = parseNumber(repairDigits(match[1]));
     if (value !== null) values.push(value);
   }
@@ -403,7 +405,8 @@ const NUTRIENT = [ENERGY, SKIP_ROW, ...ROWS.map((row) => row.pattern), /\bsare\b
 function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | null {
   if (!SERVING.test(text)) return null;
   const word = "(?:serving|portion|portie|portia)\\b";
-  const amount = "([\\dloi][\\dloi.,]*)\\s*(g|ml)\\b";
+  // Starting a word and holding a real digit, or the "ig" in "1 fig (40 g)" would do.
+  const amount = "\\b((?=[loi.,]*\\d)[\\dloi][\\dloi.,]*)\\s*(g|ml)\\b";
   const first = (pattern: string) => new RegExp(pattern, "m").exec(text);
   // Only what is plainly the size of a serving counts: a wrong one turns every
   // number wrong without a word, while none at all makes the scanner ask. So a

@@ -1,6 +1,6 @@
 import { codecFor, isObject } from "./normalize.ts";
 import type { DocKey, DocTypes } from "./normalize.ts";
-import { fillIn, merge3, same, setAt } from "./merge.ts";
+import { fillIn, getAt, merge3, same, setAt } from "./merge.ts";
 import type { Path } from "./merge.ts";
 import { separateExercises } from "./library.ts";
 import type { DayLog, Exercise } from "./types.ts";
@@ -509,7 +509,7 @@ export class RecordStore {
   /** Takes the other side of a conflict, or just dismisses it. */
   settle(conflict: Conflict, useOther: boolean): void {
     if (useOther) this.update(conflict.recordId, (value) => setAt(value, conflict.path, conflict.other));
-    this.setStatus({ conflicts: this.status.conflicts.filter((c) => c !== conflict) });
+    this.setStatus({ conflicts: this.status.conflicts.filter((c) => c.key !== conflict.key) });
   }
 
   private schedule(): void {
@@ -904,7 +904,10 @@ export class RecordStore {
       ...mine.flatMap(([id, { inherited, after, value, edit, sent }]) => {
         const generation = this.generation && markFor(this.generation, id);
         const own = { id, base: after, value, tab: this.tab, edit, sent, generation };
-        return same(after, value) ? inherited : [...inherited, own];
+        // Back to how it was, but not if something else is on its way in: should
+        // that land, this is what undoes it.
+        const nothing = same(after, value) && (sent === undefined || same(sent.value, value));
+        return nothing ? inherited : [...inherited, own];
       }),
     ];
   }
@@ -929,6 +932,7 @@ export class RecordStore {
     else if (kind === "doc") view[key] = codecFor(id)!.empty();
     else delete view[key];
     this.views = { ...this.views, [kind]: view };
+    if (this.status.conflicts.some((c) => c.recordId === id)) this.setStatus({ conflicts: this.status.conflicts });
     this.notify(kind);
   }
 
@@ -952,8 +956,16 @@ export class RecordStore {
     });
   }
 
+  /** A conflict offers what is there now, not what was when it arose. It is over once that is gone or both sides agree. */
+  private current(conflict: Conflict): Conflict[] {
+    const kept = getAt(this.entries.get(conflict.recordId)?.value, conflict.path);
+    if (kept === undefined || same(kept, conflict.other)) return [];
+    return [same(kept, conflict.kept) ? conflict : { ...conflict, kept }];
+  }
+
   private setStatus(patch: Partial<StoreStatus>): void {
     this.status = { ...this.status, ...patch };
+    if (patch.conflicts) this.status.conflicts = patch.conflicts.flatMap((c) => this.current(c));
     this.notify("status");
   }
 

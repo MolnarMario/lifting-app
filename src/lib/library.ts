@@ -81,6 +81,20 @@ export function separateExercises(
     taken.add(id);
     renamed.set(exercise.id, id);
   }
+  // The other way round: arriving sets whose exercise was deleted there, under an
+  // id that means something else here.
+  const known = new Set([...DEFAULT_EXERCISES, ...arriving].map((e) => e.id));
+  const homes = new Map(logged.map((s) => [s.id, s.exerciseId]));
+  for (const [setId, id] of arrivingSets) {
+    if (known.has(id) || renamed.has(id) || !here.some((e) => e.id === id)) continue;
+    const home = homes.get(setId);
+    if (home !== undefined) renamed.set(id, home);
+  }
+  for (const id of new Set(arrivingSets.values())) {
+    if (known.has(id) || renamed.has(id) || !here.some((e) => e.id === id)) continue;
+    renamed.set(id, `${id}-${uid().slice(0, 6)}`);
+  }
+
   // Older sets do not say whether they count reps or seconds; their own
   // exercise does. Where the one they join says otherwise, it is written down.
   const measures = new Map<string, "reps" | "seconds">();
@@ -98,7 +112,7 @@ export function separateExercises(
   };
   const out = new Map(records);
   const exercises = arriving.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id }));
-  out.set("doc/exercises", exercises.filter((e, i) => exercises.findIndex((other) => other.id === e.id) === i));
+  if (exercises.length > 0) out.set("doc/exercises", exercises.filter((e, i) => exercises.findIndex((other) => other.id === e.id) === i));
   for (const [id, value] of records) {
     if (!id.startsWith("workout/")) continue;
     const day = value as DayLog;

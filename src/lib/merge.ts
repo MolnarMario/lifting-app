@@ -150,3 +150,11 @@ export function setAt(value: unknown, path: Path, next: unknown): unknown {
   }
   return isObject(value) ? { ...value, [head]: setAt(value[head], rest, next) } : value;
 }
+
+/** The value at a path, or undefined when there is none any more. */
+export function getAt(value: unknown, path: Path): unknown {
+  if (path.length === 0) return value;
+  const [head, ...rest] = path;
+  if (Array.isArray(value)) return getAt((value as Entry[]).find((e) => e.id === head), rest);
+  return isObject(value) ? getAt(value[head], rest) : undefined;
+}

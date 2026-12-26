@@ -111,6 +111,10 @@ check("a claim that only looks like a serving size is left for the user", [
 check("the usual ways to state one still work", [
   "per portie (30 g)", "Valori medii pe portie de 30 g", "1 portie = 30 g", "Nutrition per 30 g portion", "Serving size: 1 scoop (30 g)",
 ].map((line) => servingOf(`${line}\nCalories 120`)), Array(5).fill(["serving", 30]));
+check("letters in a food's name are not an amount", [
+  servingOf("Serving size 1 fig (40 g)\nCalories 30"), servingOf("Serving size 1 oil g\nCalories 30"),
+], [["serving", 40], ["serving", null]]);
+check("nor are they calories", macros("Energie valori kcal 469\nProteine 6 g")[0], 469);
 check("energy per serving is compared like for like",
   parseLabel("per portie (30 g)\nValoare energetica 502 kJ / 120 kcal\nGrasimi 6 g\nGlucide 13,5 g\nProteine 3 g").warnings,
   ["The label is per 30 g serving; the values below were rescaled to 100."]);

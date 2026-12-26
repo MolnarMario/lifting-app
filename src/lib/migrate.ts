@@ -590,7 +590,15 @@ function planImport(store: RecordStore, read: ReadRaw): { records: SavedRecord[]
         .filter((c): c is Record<string, unknown> => isObject(c) && typeof c.name === "string")
         .map((c) => ({ ...c, id: typeof c.id === "string" ? c.id : "cx-" + slugify(String(c.name)) })),
     );
-    const known = [...legacyCustoms, ...store.view("doc").exercises];
+    // From here on every exercise has one id, whichever build it came from.
+    const here = store.view("doc").exercises;
+    const used = new Set([...DEFAULT_EXERCISES, ...here].map((e) => e.id));
+    for (const exercise of legacyCustoms) {
+      const match = here.find((e) => e.name.trim().toLowerCase() === exercise.name.trim().toLowerCase());
+      if (match) exercise.id = match.id;
+      else if (used.has(exercise.id)) exercise.id = freeId(exercise.name, used);
+    }
+    const known = [...legacyCustoms, ...here];
     const ctx: DayContext = {
       names: buildNameIndex(known),
       added: [],
@@ -607,7 +615,9 @@ function planImport(store: RecordStore, read: ReadRaw): { records: SavedRecord[]
       report.sets += day.sets.length;
     }
 
-    const exercises = [...legacyCustoms, ...ctx.added];
+    // Those already here come along too, as the sets may belong to them.
+    const arriving = [...legacyCustoms, ...ctx.added];
+    const exercises = [...arriving, ...here.filter((e) => !arriving.some((a) => a.id === e.id))];
     if (exercises.length > 0) records.push({ id: "doc/exercises", value: exercises });
     report.customExercises = legacyCustoms.length;
     report.createdExercises.sort();

@@ -343,6 +343,14 @@ function shelf() {
     workout(store, "2026-08-01").sets[0].exerciseId, joined === orphan, store.view("doc").exercises.find((e) => e.id === joined)?.name,
   ], [orphan, false, "Press"]);
 
+  // The same the other way: their exercise is gone, and its id is somebody else's here.
+  store.update<Exercise[]>("doc/exercises", (list) => [...list, { ...named("cx-row", "Row machine"), timed: true }]);
+  const theirs = [{ id: "workout/2026-08-03", value: { sets: [set("q", { exerciseId: "cx-row" })] } }];
+  await store.mergeIn(theirs);
+  await store.mergeIn(theirs);
+  const lost = workout(store, "2026-08-03").sets;
+  check("nor are arriving ones", [lost.length, lost[0].exerciseId !== "cx-row", store.view("doc").exercises.some((e) => e.id === lost[0].exerciseId)], [1, true, false]);
+
   // Cleared from the crash screen, then restored from a backup of the same log.
   const whole = structuredClone(store.snapshot());
   store.update<Exercise[]>("doc/exercises", () => []);
@@ -559,4 +567,73 @@ function shelf() {
   const [first] = workout(store, DAY).sets;
   check("a value of the wrong kind is left out and its original kept", [first.kneeGear ?? null, first.straps ?? null, store.getStatus().damaged, store.unreadable().length], [null, null, [`workout/${DAY}`], 1]);
   check("good gear stays", workout(store, "2026-10-02").sets[0].kneeGear, "Wraps");
+}
+
+{
+  // Typed and cleared again while the first of the two was being written.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const note = (s: RecordStore, notes: string) => s.update<DayLog>(`workout/${DAY}`, (d) => ({ ...d, notes }));
+  const one = await RecordStore.open(backend, { stash: between.join() });
+  addSet(one, DAY, set("a"));
+  await one.flush();
+  note(one, "typo");
+  const writing = one.flush();
+  await Promise.resolve();
+  await Promise.resolve();
+  note(one, "");
+  one.stashPending();
+  const left = structuredClone(between.kept.get("t1") ?? []);
+  const landed = structuredClone(backend.records);
+  await writing;
+  check("clearing a note is put aside while the note is on its way in", left.length, 1);
+
+  // Closed right there: only the first write landed.
+  const record = landed.get(`workout/${DAY}`)!;
+  record.value = left[0].sent?.value;
+  record.seen = { t1: left[0].sent?.edit ?? 0 };
+  const half = new MemoryBackend();
+  half.records = landed;
+  between.kept.set("t1", left);
+  between.close("t1");
+  check("so the note does not come back", workout(await RecordStore.open(half, { stash: between.join() }), DAY).notes, "");
+}
+
+{
+  const backend = new MemoryBackend();
+  const note = (s: RecordStore, notes: string) => s.update<DayLog>(`workout/${DAY}`, (d) => ({ ...d, notes }));
+  const one = await RecordStore.open(backend);
+  const two = await RecordStore.open(backend);
+  note(two, "B");
+  await two.flush();
+  note(one, "A");
+  await one.flush();
+  await two.reload([`workout/${DAY}`]);
+  note(two, "C");
+  await two.flush();
+  await one.reload([`workout/${DAY}`]);
+  check("a conflict offers what is there now", one.getStatus().conflicts.map((c) => [c.kept, c.other]), [["C", "B"]]);
+  note(one, "B");
+  check("and is over once both sides agree", one.getStatus().conflicts, []);
+}
+
+{
+  const damaged = async (id: string, value: unknown) => {
+    const backend = new MemoryBackend();
+    backend.records.set(id, { id, rev: "r", value });
+    return (await RecordStore.open(backend)).getStatus().damaged.length === 1;
+  };
+  const entry = { id: "e", foodId: "f", name: "Rice", type: "solid", qty: 100, unit: "g", kcal: 360, fat: 1, carbs: 79, fiber: 1, protein: 7 };
+  check("anything normalising would lose is noticed", await Promise.all([
+    damaged("doc/maxes", { squat: "150" }),
+    damaged(`workout/${DAY}`, { sets: [], notes: 5 }),
+    damaged(`food/${DAY}`, { entries: [{ ...entry, kcal: "360" }] }),
+    damaged("doc/goals", { kcal: "2400" }),
+  ]), [true, true, true, true]);
+  check("what is merely unset, unknown or repeated is not", await Promise.all([
+    damaged("doc/maxes", { squat: 0, bench: null }),
+    damaged(`workout/${DAY}`, { sets: [set("a"), set("a")], rating: null, colour: "red" }),
+    damaged(`food/${DAY}`, { entries: [entry], water: 0 }),
+    damaged("doc/exercises", [{ id: "x", name: "X", group: "Other", isCustom: false, straps: true }]),
+  ]), [false, false, false, false]);
 }

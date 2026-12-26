@@ -57,16 +57,6 @@ function normalizeSet(raw: unknown): SetEntry | null {
   };
 }
 
-/** False when a set holds a value of a kind it cannot have. Null or missing is just unset. */
-function setIntact(raw: unknown): boolean {
-  const set = normalizeSet(raw) as Record<string, unknown> | null;
-  if (set === null) return false;
-  const given = raw as Record<string, unknown>;
-  return ["weight", "reps", "intensityValue", "measure", "stance", "beltless", "straps", "kneeGear"].every(
-    (key) => given[key] === undefined || given[key] === null || given[key] === set[key],
-  );
-}
-
 export function normalizeDay(raw: unknown): DayLog {
   const d = (isObject(raw) ? raw : {}) as Partial<DayLog>;
   const readiness = { ...emptyReadiness(), ...(isObject(d.readiness) ? d.readiness : {}) } as Readiness;
@@ -186,43 +176,43 @@ export interface Codec {
   intact: (raw: unknown) => boolean;
 }
 
-const listIntact = (raw: unknown, ok: (item: unknown) => boolean) => Array.isArray(raw) && raw.every(ok);
+/** Set fields that normalising leaves out altogether when they make no sense. */
+const OPTIONAL = ["measure", "stance", "beltless", "straps", "kneeGear"];
 
-const WORKOUT: Codec = {
-  empty: emptyDay,
-  normalize: normalizeDay,
-  intact: (raw) => isObject(raw) && listIntact(raw.sets, setIntact),
-};
+/**
+ * True when `out`, the normalised `raw`, still says everything `raw` did. Blank
+ * values say nothing, fields this version does not know are not its to judge,
+ * and ids may have been made unique.
+ */
+function keeps(raw: unknown, out: unknown): boolean {
+  if (raw === undefined || raw === null || raw === "" || raw === 0 || raw === false) return true;
+  if (Array.isArray(out)) return Array.isArray(raw) && raw.length === out.length && raw.every((item, i) => keeps(item, out[i]));
+  if (isObject(out)) {
+    return (
+      isObject(raw) &&
+      [...Object.keys(out), ...OPTIONAL].every((key) => (key === "id" && typeof raw.id === "string") || keeps(raw[key], out[key]))
+    );
+  }
+  return Object.is(raw, out);
+}
 
-const FOOD_DAY: Codec = {
-  empty: emptyFoodDay,
-  normalize: normalizeFoodDay,
-  intact: (raw) => isObject(raw) && listIntact(raw.entries, (e) => normalizeEntry(e) !== null),
-};
+function codec<T>(empty: () => T, normalize: (raw: unknown) => T, shape: (raw: unknown) => boolean) {
+  return { empty, normalize, intact: (raw: unknown) => shape(raw) && keeps(raw, normalize(raw)) };
+}
+
+const isIdList = (raw: unknown) => Array.isArray(raw) && raw.every((x) => typeof x === "string");
+const ids = { empty: (): string[] => [], normalize: normalizeIds, intact: isIdList };
+
+const WORKOUT: Codec = codec(emptyDay, normalizeDay, (raw) => isObject(raw) && Array.isArray(raw.sets));
+const FOOD_DAY: Codec = codec(emptyFoodDay, normalizeFoodDay, (raw) => isObject(raw) && Array.isArray(raw.entries));
 
 export const DOCS = {
-  goals: { empty: emptyGoals, normalize: normalizeGoals, intact: isObject },
-  foods: {
-    empty: () => [],
-    normalize: normalizeFoods,
-    intact: (raw: unknown) => listIntact(raw, (f) => normalizeFood(f) !== null),
-  },
-  removedFoods: {
-    empty: () => [],
-    normalize: normalizeIds,
-    intact: (raw: unknown) => listIntact(raw, (x) => typeof x === "string"),
-  },
-  exercises: {
-    empty: () => [],
-    normalize: normalizeExercises,
-    intact: (raw: unknown) => listIntact(raw, isExercise),
-  },
-  removedExercises: {
-    empty: () => [],
-    normalize: normalizeIds,
-    intact: (raw: unknown) => listIntact(raw, (x) => typeof x === "string"),
-  },
-  maxes: { empty: () => normalizeMaxes(null), normalize: normalizeMaxes, intact: isObject },
+  goals: codec(emptyGoals, normalizeGoals, isObject),
+  foods: codec((): Food[] => [], normalizeFoods, Array.isArray),
+  removedFoods: ids,
+  exercises: codec((): Exercise[] => [], normalizeExercises, Array.isArray),
+  removedExercises: ids,
+  maxes: codec(() => normalizeMaxes(null), normalizeMaxes, isObject),
 } satisfies Record<string, Codec>;
 
 export type DocKey = keyof typeof DOCS;

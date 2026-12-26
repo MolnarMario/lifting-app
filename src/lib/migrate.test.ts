@@ -245,6 +245,21 @@ const LEGACY: Saved = {
 }
 
 {
+  // The original build's custom exercise has the id of a different one here.
+  const old: Saved = {
+    "ironlog.custom": [{ id: "cx-rdl", name: "R.D.L.", group: "Other", custom: true }],
+    "ironlog.days": { "2025-06-01": { entries: ["R.D.L.", "My RDL"].map((exerciseName, i) => ({ id: `m${i}`, groupId: "g", exerciseName, weight: 50, reps: 5, unit: "kg" })) } },
+  };
+  const backend = new MemoryBackend();
+  backend.records.set("doc/exercises", { id: "doc/exercises", rev: "r", value: [{ id: "cx-rdl", name: "My RDL", group: "Other", isCustom: true }] });
+  backend.records.set("meta/copied", { id: "meta/copied", rev: "r", value: { signature: "", source: { "ironlog.custom": JSON.stringify(old["ironlog.custom"]) } } });
+  const { store, read } = await start(old, backend);
+  await runMigration(store, read);
+  const nameOf = (id: string) => store.view("doc").exercises.find((e) => e.id === id)?.name;
+  check("imported sets go to the exercise they name", store.view("workout")["2025-06-01"].sets.map((x) => nameOf(x.exerciseId)), ["R.D.L.", "My RDL"]);
+}
+
+{
   const { store, read, backend } = await start(LEGACY);
   check("legacy data offers an import", migrationAvailable(store, read), true);
   check("until then its pounds are not shown as kilograms", store.view("doc").maxes.squat, null);
