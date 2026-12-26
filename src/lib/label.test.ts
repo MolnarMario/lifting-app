@@ -102,6 +102,15 @@ check("a serving size on the calorie row is not its value", [
   "Calories per 30 g serving 120", "Calories per serving (30 g) 120", "Calories per 30 g serving\n120",
 ].map((row) => macros(`${row}\nTotal Fat 3 g\nProtein 6 g`)), Array(3).fill([400, 20, 0, 10, 0]));
 check("nor is a nutrient's own amount the serving", servingOf("Calories 120\nTotal Fat per serving 3 g"), ["serving", null]);
+check("a claim that only looks like a serving size is left for the user", [
+  "Amount per serving\nCalories 120\nFat 5 g\nCarbs 20g per serving",
+  "Amount per serving\nCalories 120\nOmega 3 1 g per serving",
+  "Amount per serving\nCalories 120\nCreatine per serving 5 g",
+  "Amount per serving\nCalories 120\nTotal Fat\n3 g per serving",
+].map(servingOf), Array(4).fill(["serving", null]));
+check("the usual ways to state one still work", [
+  "per portie (30 g)", "Valori medii pe portie de 30 g", "1 portie = 30 g", "Nutrition per 30 g portion", "Serving size: 1 scoop (30 g)",
+].map((line) => servingOf(`${line}\nCalories 120`)), Array(5).fill(["serving", 30]));
 check("energy per serving is compared like for like",
   parseLabel("per portie (30 g)\nValoare energetica 502 kJ / 120 kcal\nGrasimi 6 g\nGlucide 13,5 g\nProteine 3 g").warnings,
   ["The label is per 30 g serving; the values below were rescaled to 100."]);

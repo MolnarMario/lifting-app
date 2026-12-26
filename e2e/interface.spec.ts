@@ -97,3 +97,17 @@ test("weekly tables start with the latest week", async ({ page }) => {
   await card.getByText("Show the numbers").click();
   await expect(card.locator("tbody tr").first().locator("td").last()).toHaveText("77");
 });
+
+test("clicking a grouped best opens the session that set it", async ({ page }) => {
+  await page.setViewportSize({ width: 380, height: 900 });
+  // Every session is a rest between records except one, well before the latest.
+  const days = Object.fromEntries(Array.from({ length: 700 }, (_, i) => [dayKey(-i), workout(set({ id: `s${i}`, weight: i === 350 ? 200 : 100, reps: 1 }))]));
+  await openWith(page, { "ironlog.days": days, "ironlog.progress.range": "all" });
+  await tab(page, "Progress");
+  const chart = page.locator(".chart-wrap", { has: page.locator(".chart-pr") }).first();
+  const top = await chart.locator(".chart-pr").evaluateAll((dots) =>
+    dots.map((d) => ({ x: Number(d.getAttribute("cx")), y: Number(d.getAttribute("cy")) })).sort((a, b) => a.y - b.y)[0],
+  );
+  await chart.locator(".chart-hit").click({ position: top });
+  await expect(page.getByRole("dialog").or(page.locator("table.log").first()).first()).toContainText("200");
+});

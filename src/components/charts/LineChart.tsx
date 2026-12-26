@@ -161,8 +161,13 @@ export function LineChart({
     return rows.length === 0 ? null : { head: `${xFormat(labels[start])} – ${xFormat(labels[end])}`, rows };
   }
 
-  /** The point a click on a group opens: its latest with anything in it. */
+  /** The point a click on a group opens: the one behind a best, or else the latest with anything in it. */
   function pickable(g: number): number {
+    if (groupBy === "max") {
+      for (let i = groups[g].start; i <= groups[g].end; i++) {
+        if (series.some((s, si) => s.data[i] !== null && s.data[i] === drawn[si][g])) return i;
+      }
+    }
     for (let i = groups[g].end; i > groups[g].start; i--) if (series.some((s) => s.data[i] !== null)) return i;
     return groups[g].start;
   }

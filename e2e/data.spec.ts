@@ -293,5 +293,19 @@ test("a restored backup offers the old data it carried, without a reload", async
   await fresh.keyboard.press("Escape");
   await fresh.getByRole("button", { name: "Import", exact: true }).click();
   await expect(fresh.getByText(/Imported 1 day and 1 set/)).toBeVisible();
+
+  // A device with old data of its own has no place for it, and says so.
+  const busy = await context.newPage();
+  await busy.route(/^https?:\/\/(?!localhost)/, (route) => route.abort());
+  await busy.goto("/");
+  await busy.evaluate(async () => {
+    localStorage.clear();
+    localStorage.setItem("ironlog.maxes", JSON.stringify({ squat: 100, bench: null, deadlift: null }));
+  });
+  await busy.reload();
+  await busy.getByRole("button", { name: "Backup and restore" }).click();
+  await busy.locator('input[type="file"]').setInputFiles(path);
+  await busy.getByRole("button", { name: "Add what is missing here" }).click();
+  await expect(busy.getByText(/still only in the file/)).toBeVisible();
   await context.close();
 });

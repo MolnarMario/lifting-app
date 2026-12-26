@@ -148,11 +148,13 @@ interface Entry {
   dirty: boolean;
   /** This tab's number for the latest edit in `value`. */
   edit: number;
-  /** Edits taken over from tabs that are gone, by tab. */
-  taken: Record<string, number>;
+  /** Edits taken over from tabs that are gone. Kept whole, as yet another tab may turn out to have saved one first. */
+  inherited: StashedEdit[];
+  /** `base` with the inherited edits applied: what this tab's own edits continue from. */
+  after: unknown;
   /** The state now being written. */
   sent?: { edit: number; value: unknown };
-  /** States put aside since `base`. Where tabs cannot tell whether another is still open, one may have saved them. */
+  /** States put aside since `after`. Where tabs cannot tell whether another is still open, one may have saved them. */
   aside: { edit: number; value: unknown }[];
 }
 
@@ -195,12 +197,12 @@ const SECTIONS: Section[] = ["workouts", "food", "exercises"];
 const generationIn = (record: StoredRecord | undefined): Generation =>
   isObject(record?.value) ? (record.value as Generation) : {};
 /** Like `remaining`, for an edit this tab still holds itself. */
-function ownRemaining(entry: Entry, seen: Record<string, number> | undefined, tab: string): { base: unknown } | null {
-  const saved = seen?.[tab] ?? 0;
+function ownRemaining(entry: Entry, seen: Record<string, number>, tab: string): { base: unknown } | null {
+  const saved = seen[tab] ?? 0;
   // Not past what `base` already includes: nobody else has saved any of it.
-  if (saved <= (entry.seen[tab] ?? 0)) return { base: entry.base };
+  if (saved <= (entry.seen[tab] ?? 0)) return { base: entry.after };
   if (saved >= entry.edit) return null;
-  return { base: entry.aside.filter((state) => state.edit <= saved).at(-1)?.value ?? entry.base };
+  return { base: entry.aside.filter((state) => state.edit <= saved).at(-1)?.value ?? entry.after };
 }
 
 const markFor = (generation: Generation, id: string) => generation[sectionOf(id)] ?? null;
@@ -226,6 +228,10 @@ function remaining(edit: StashedEdit, seen: Record<string, number>, generation: 
 
 /** The data was saved, but could not be read back to check it. */
 export class UncheckedError extends Error {}
+
+const newEntry = (value: unknown, rev: string | null, seen: Record<string, number>): Entry => ({
+  base: value, rev, seen, value, dirty: false, edit: 0, inherited: [], after: value, aside: [],
+});
 
 const kindOf = (id: string) => id.slice(0, id.indexOf("/")) as Kind;
 const keyOf = (id: string) => id.slice(id.indexOf("/") + 1);
@@ -346,8 +352,8 @@ export class RecordStore {
     this.replay(this.leftover.splice(0), conflicts);
     for (const [id, e] of mine) {
       const now = this.entryOf(id);
-      const value = combine(id, e.base, e.value, now.value, conflicts);
-      this.entries.set(id, { ...now, value, dirty: true, edit: e.edit });
+      const moved = this.rebase(id, e, now.seen, now.value, conflicts);
+      this.entries.set(id, { ...now, ...moved, inherited: [...now.inherited, ...moved.inherited] });
     }
     this.loaded = true;
     this.rebuildViews();
@@ -377,7 +383,7 @@ export class RecordStore {
     for (const edit of this.leftover) {
       const now = this.entryOf(edit.id);
       const value = combine(edit.id, edit.base, edit.value, now.value);
-      this.entries.set(edit.id, { ...now, base: value, value });
+      this.entries.set(edit.id, { ...now, base: value, after: value, value });
     }
     this.rebuildViews();
     this.fail(cause);
@@ -389,15 +395,31 @@ export class RecordStore {
     for (const [id, change] of this.copy?.records ?? []) {
       const now = this.entryOf(id);
       const value = applyCopy(id, now.value, change);
-      this.entries.set(id, { ...now, base: value, value });
+      this.entries.set(id, { ...now, base: value, after: value, value });
     }
+  }
+
+  /** Moves what is not saved yet onto a newer version of the record, leaving out whatever that already has. */
+  private rebase(id: string, entry: Entry, seen: Record<string, number>, theirs: unknown, found?: Conflict[]) {
+    const { normalize } = codecFor(id)!;
+    const inherited: StashedEdit[] = [];
+    let after = theirs;
+    for (const edit of entry.inherited) {
+      const left = remaining(edit, seen, this.generation ?? {});
+      if (left === null) continue;
+      after = combine(id, normalize(left.base), normalize(edit.value), after, found);
+      inherited.push(edit);
+    }
+    const own = ownRemaining(entry, seen, this.tab);
+    const value = own ? combine(id, own.base, entry.value, after, found) : after;
+    return { inherited, after, value, edit: entry.edit, dirty: inherited.length > 0 || own !== null, aside: [] };
   }
 
   private entryOf(id: string): Entry {
     const existing = this.entries.get(id);
     if (existing) return existing;
     const value = codecFor(id)!.empty();
-    return { base: value, rev: null, seen: {}, value, dirty: false, edit: 0, taken: {}, aside: [] };
+    return newEntry(value, null, {});
   }
 
   private outstanding(): boolean {
@@ -446,6 +468,8 @@ export class RecordStore {
     for (const [id, change] of copying ? pending.records : []) {
       out.set(id, applyCopy(id, readValue(id, saved.get(id)), change));
     }
+    // Without its note, wherever this ends up would copy the same data again.
+    if (copying) out.set(`meta/${pending.metaKey}`, pending.metaValue);
     const value = (id: string) => (out.has(id) ? codecFor(id)!.normalize(out.get(id)) : codecFor(id)!.empty());
     for (const edit of this.waiting()) {
       const left = remaining(edit, saved.get(edit.id)?.seen ?? {}, generationIn(saved.get(GENERATION)));
@@ -571,16 +595,16 @@ export class RecordStore {
           const change = copying ? copy.records.get(id) : undefined;
           let value = change ? applyCopy(id, saved, change, conflicts) : saved;
           const own = mine.get(id);
-          const left = own ? ownRemaining(own, record?.seen, this.tab) : null;
-          if (own && left) value = combine(id, left.base, own.value, value, conflicts);
-          else if (record ? same(value, saved) : change === undefined) {
+          if (own) value = this.rebase(id, own, record?.seen ?? {}, value, conflicts).value;
+          if (record ? same(value, saved) : change === undefined && !own) {
             if (record) after.set(id, { ...record, value: saved });
             continue;
           }
 
           const original = record && quarantineOf(record);
           if (original) put.push(original);
-          const seen = own ? noteSeen(record?.seen, { ...own.taken, [this.tab]: own.edit }) : (record?.seen ?? {});
+          const marks = own && { ...Object.fromEntries(own.inherited.map((e) => [e.tab, e.edit])), [this.tab]: own.edit };
+          const seen = marks ? noteSeen(record?.seen, marks) : (record?.seen ?? {});
           const next = { id, rev: uid(), value, seen };
           after.set(id, next);
           put.push(next);
@@ -610,14 +634,10 @@ export class RecordStore {
       if (untouched && !record) this.entries.delete(id);
       else {
         this.entries.set(id, {
-          base,
-          rev: record?.rev ?? null,
-          seen: record?.seen ?? {},
+          ...newEntry(base, record?.rev ?? null, record?.seen ?? {}),
           value: untouched ? base : combine(id, before.get(id), now.value, base, conflicts),
           dirty: !untouched,
           edit: now?.edit ?? 0,
-          taken: {},
-          aside: [],
         });
       }
       if (copy === null && this.entries.get(id)?.value !== now?.value) this.show(id);
@@ -670,19 +690,9 @@ export class RecordStore {
       const saved = readValue(id, record);
       const change = this.copy?.records.get(id);
       const theirs = change ? applyCopy(id, saved, change) : saved;
-      const left = entry.dirty ? ownRemaining(entry, record?.seen, this.tab) : null;
-      if (!record && !left && !change) this.entries.delete(id);
-      else {
-        this.entries.set(id, {
-          ...entry,
-          base: theirs,
-          rev: record?.rev ?? null,
-          seen: record?.seen ?? {},
-          value: left ? combine(id, left.base, entry.value, theirs, conflicts) : theirs,
-          dirty: left !== null,
-          aside: [],
-        });
-      }
+      const moved = entry.dirty ? this.rebase(id, entry, record?.seen ?? {}, theirs, conflicts) : null;
+      if (!record && !moved?.dirty && !change) this.entries.delete(id);
+      else this.entries.set(id, { ...newEntry(theirs, record?.rev ?? null, record?.seen ?? {}), ...moved });
       this.show(id);
     }
     if (conflicts.length > 0) this.setStatus({ conflicts: [...this.status.conflicts, ...conflicts] });
@@ -700,16 +710,20 @@ export class RecordStore {
       const codec = codecFor(id);
       if (codec !== null) given.set(id, codec.normalize(value));
     }
-    const ids = [...given.keys()];
     if (!(await this.flush())) throw new Error(this.status.error ?? "Earlier changes are not saved yet.");
 
     let conflicts: MergeResult["conflicts"] = [];
     let incoming = given;
     await this.enqueue(() =>
-      this.backend.commit([...new Set([...ids, "doc/exercises"])], (latest) => {
+      this.backend.commit("all", (latest) => {
         conflicts = [];
         const put: StoredRecord[] = [];
-        incoming = separateExercises(given, readValue("doc/exercises", latest.get("doc/exercises")) as Exercise[]);
+        const days = [...latest.values()].filter((r) => r.id.startsWith("workout/") && codecFor(r.id) !== null);
+        incoming = separateExercises(
+          given,
+          readValue("doc/exercises", latest.get("doc/exercises")) as Exercise[],
+          days.flatMap((r) => (readValue(r.id, r) as DayLog).sets),
+        );
         for (const [id, value] of incoming) {
           const record = latest.get(id);
           const current = readValue(id, record);
@@ -814,9 +828,7 @@ export class RecordStore {
     }
     if (codecFor(record.id) === null) return;
     const value = readValue(record.id, record);
-    this.entries.set(record.id, {
-      base: value, rev: record.rev, seen: record.seen ?? {}, value, dirty: false, edit: 0, taken: {}, aside: [],
-    });
+    this.entries.set(record.id, newEntry(value, record.rev, record.seen ?? {}));
   }
 
   private keepOriginal(record: StoredRecord): void {
@@ -836,15 +848,17 @@ export class RecordStore {
     for (const edit of edits) {
       const { normalize } = codecFor(edit.id)!;
       const entry = this.entryOf(edit.id);
-      const left = remaining(edit, { ...entry.seen, ...entry.taken }, this.generation ?? {});
-      if (left === null) continue;
-      const value = combine(edit.id, normalize(left.base), normalize(edit.value), entry.value, conflicts);
+      const left = remaining(edit, entry.seen, this.generation ?? {});
+      if (left === null || entry.inherited.some((e) => e.tab === edit.tab && e.edit >= edit.edit)) continue;
+      const onto = (value: unknown, found?: Conflict[]) =>
+        combine(edit.id, normalize(left.base), normalize(edit.value), value, found);
+      const after = onto(entry.after);
       this.entries.set(edit.id, {
         ...entry,
-        value,
+        after,
+        value: onto(entry.value, conflicts),
         dirty: true,
-        edit: ++this.edits,
-        taken: { ...entry.taken, [edit.tab]: edit.edit },
+        inherited: [...entry.inherited, edit],
       });
     }
   }
@@ -876,7 +890,7 @@ export class RecordStore {
 
   /** Drops unsaved edits to records that were just cleared, so they cannot bring them back, here or in other tabs. */
   forget(owns: (id: string) => boolean): void {
-    for (const [id, e] of this.entries) if (owns(id)) this.entries.set(id, { ...e, dirty: false });
+    for (const [id, e] of this.entries) if (owns(id)) this.entries.set(id, { ...e, dirty: false, inherited: [] });
     this.leftover = this.leftover.filter((e) => !owns(e.id));
     this.stashDirty();
     this.options.channel?.post([GENERATION]);
@@ -887,9 +901,10 @@ export class RecordStore {
     const mine = [...this.entries].filter(([, e]) => e.dirty);
     return [
       ...this.leftover,
-      ...mine.map(([id, { base, value, edit, sent }]) => {
+      ...mine.flatMap(([id, { inherited, after, value, edit, sent }]) => {
         const generation = this.generation && markFor(this.generation, id);
-        return { id, base, value, tab: this.tab, edit, sent, generation };
+        const own = { id, base: after, value, tab: this.tab, edit, sent, generation };
+        return same(after, value) ? inherited : [...inherited, own];
       }),
     ];
   }

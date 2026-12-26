@@ -331,6 +331,23 @@ function shelf() {
   ]);
   const held = workout(store, "2026-09-03").sets[0];
   check("seconds stay seconds under an exercise that counts reps", [held.exerciseId, held.measure], ["cx-sled", "seconds"]);
+
+  // Sets here whose exercise an earlier version deleted.
+  const orphan = "cx-press";
+  addSet(store, "2026-08-01", set("o", { exerciseId: orphan, weight: 50 }));
+  await store.flush();
+  const press = { ...named(orphan, "Press"), timed: true };
+  await store.mergeIn([{ id: "doc/exercises", value: [press] }, { id: "workout/2026-08-02", value: { sets: [set("p", { exerciseId: orphan })] } }]);
+  const joined = workout(store, "2026-08-02").sets[0].exerciseId;
+  check("sets without an exercise are not given to a stranger", [
+    workout(store, "2026-08-01").sets[0].exerciseId, joined === orphan, store.view("doc").exercises.find((e) => e.id === joined)?.name,
+  ], [orphan, false, "Press"]);
+
+  // Cleared from the crash screen, then restored from a backup of the same log.
+  const whole = structuredClone(store.snapshot());
+  store.update<Exercise[]>("doc/exercises", () => []);
+  await store.mergeIn(whole);
+  check("but a log's own backup gives them back", workout(store, "2026-08-02").sets[0].exerciseId === joined && store.view("doc").exercises.some((e) => e.id === joined), true);
   check("names that shorten alike get their own ids", newExerciseId("RDL", [], {}) === newExerciseId("R.D.L.", [], {}), false);
 }
 
@@ -513,6 +530,24 @@ function shelf() {
   drink(one, 50);
   await one.flush();
   check("nor is anything after it", water(one), 400);
+}
+
+{
+  // No locks, and two tabs opened at once: both find the same leftover.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const gone = await RecordStore.open(backend, { stash: between.join(false) });
+  backend.full = true;
+  drink(gone);
+  await settle();
+  const [one, two] = await Promise.all([1, 2].map(() => RecordStore.open(backend, { stash: between.join(false) })));
+  await settle();
+  drink(two, 100);
+  await settle();
+  backend.full = false;
+  await one.flush();
+  await two.flush();
+  check("a leftover two tabs found is added once", water(await RecordStore.open(backend)), 350);
 }
 
 {

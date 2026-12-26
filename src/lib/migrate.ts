@@ -5,7 +5,7 @@ import type { DayLog, Exercise, IntensityType, Maxes, SetEntry, Stance, Unit } f
 import type { Food, FoodDay, FoodEntry, FoodGoals, QtyUnit } from "./food.ts";
 import { emptyGoals } from "./food.ts";
 import { roundKg, slugify, toKg, uid } from "./format.ts";
-import { finite, isObject, normalizeExercises, normalizeIds, withStableIds } from "./normalize.ts";
+import { codecFor, finite, isObject, normalizeExercises, normalizeIds, withStableIds } from "./normalize.ts";
 import type { CopyPlan, RecordStore, StoredRecord } from "./records.ts";
 import { describeChange } from "./describe.ts";
 
@@ -481,7 +481,7 @@ interface Copied {
  * start, but there is only something to do when the old keys changed since last
  * time, which happens if a tab left open across an update kept writing to them.
  * That tab's changes are then merged like any other tab's. Also returns the
- * keys that could not be read.
+ * keys that could not be read, and the records being copied that only partly could.
  */
 export function planCopyForward(
   getMeta: (key: string) => unknown,
@@ -490,6 +490,8 @@ export function planCopyForward(
   const signature = COPY_KEYS.map((key) => hash(read(key) ?? "")).join("|");
   const before = asCopied(getMeta(COPIED));
   const now = planCopy(read);
+  // Dropped on the way in, so the store never sees that something was missing.
+  const partial = now.records.filter((r) => !codecFor(r.id)!.intact(r.value)).map((r) => r.id);
   if (before?.signature === signature) return { plan: null, damaged: now.damaged };
   if (before === undefined && COPY_KEYS.every((key) => read(key) === null)) return { plan: null, damaged: [] };
 
@@ -511,7 +513,7 @@ export function planCopyForward(
     if (raw !== null && !now.damaged.includes(key)) source[key] = raw;
   }
   const metaValue: Copied = { signature, source };
-  return { plan: { records, metaKey: COPIED, metaValue }, damaged: now.damaged };
+  return { plan: { records, metaKey: COPIED, metaValue }, damaged: [...now.damaged, ...partial.filter((id) => records.has(id))] };
 }
 
 /** The previous release's keys behind each part of the log that can be cleared on its own. */
@@ -548,13 +550,20 @@ function archiveDeleted(from: unknown, to: unknown): Exercise[] {
  * Puts back the old keys a backup carried, on a device that has none, so data
  * from the original build that was never imported can still be. The note of what
  * was copied goes first: without it the next start would copy those keys again.
+ * "left out" means the file holds old data that did not make it here.
  */
 export async function restoreOriginals(
   store: RecordStore,
   originals: Record<string, string>,
   meta: Record<string, unknown>,
-): Promise<void> {
-  if (store.getMeta(COPIED) !== undefined || ORIGINAL_KEYS.some((key) => readLocal(key) !== null)) return;
+): Promise<"done" | "left out"> {
+  const read: ReadRaw = (key) => originals[key] ?? null;
+  if (ORIGINAL_KEYS.every((key) => read(key) === null || read(key) === readLocal(key))) return "done";
+  if (store.getMeta(COPIED) !== undefined || ORIGINAL_KEYS.some((key) => readLocal(key) !== null)) {
+    // This device has old data of its own there. It only matters if the
+    // backup's was never imported; otherwise the log itself has it.
+    return migrationAvailable(store, read, isObject(meta[IMPORTED])) ? "left out" : "done";
+  }
   const copied = asCopied(meta[COPIED]);
   if (copied) await store.writeMeta(COPIED, copied);
   if (isObject(meta[IMPORTED])) await store.writeMeta(IMPORTED, meta[IMPORTED]);
@@ -562,6 +571,7 @@ export async function restoreOriginals(
     if (originals[key] !== undefined) window.localStorage.setItem(key, originals[key]);
   }
   store.noteChanged();
+  return "done";
 }
 
 // --- the original build ------------------------------------------------------
@@ -665,12 +675,15 @@ function foodWasSkipped(store: RecordStore, food: LegacyFood): boolean {
   const saved = store.view("food");
   const plan = migrateFood(food, emptyReport());
   const days = Object.entries(plan.days);
+  // Entries have ids, so they tell for certain. A day's water or weight can
+  // match by coincidence, and only counts when there is nothing better.
+  if (days.some(([, day]) => day.entries.length > 0)) {
+    return !days.some(([date, day]) => day.entries.some((e) => saved[date]?.entries.some((n) => n.id === e.id)));
+  }
   if (days.length > 0) {
     return !days.some(([date, day]) => {
       const now = saved[date];
-      if (!now) return false;
-      if (day.entries.length > 0) return day.entries.some((e) => now.entries.some((n) => n.id === e.id));
-      return (day.water > 0 && now.water === day.water) || (day.bw !== null && now.bw === day.bw);
+      return now && ((day.water > 0 && now.water === day.water) || (day.bw !== null && now.bw === day.bw));
     });
   }
   // Only a pantry or goals: skipped if none of it is here.
@@ -685,8 +698,12 @@ function foodWasSkipped(store: RecordStore, food: LegacyFood): boolean {
 }
 
 /** True when the original build left data here that has not been imported. */
-export function migrationAvailable(store: RecordStore, read: ReadRaw = readLocal): boolean {
-  if (store.getMeta(IMPORTED) !== undefined) return false;
+export function migrationAvailable(
+  store: RecordStore,
+  read: ReadRaw = readLocal,
+  imported = store.getMeta(IMPORTED) !== undefined,
+): boolean {
+  if (imported) return false;
   const food = legacyFood(read);
   if (read(OLD_MARKER) !== null) return food !== null && foodWasSkipped(store, food);
 

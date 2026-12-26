@@ -193,6 +193,37 @@ const LEGACY: Saved = {
 }
 
 {
+  // Backed up from the crash screen while the copy could not be written.
+  const saved: Saved = {
+    "ironlog.days": { "2026-10-01": NEW_DAY },
+    "ironlog.food.v1": { foods: [], days: { "2026-10-01": { entries: [], water: 500, bw: null, cans: 0 } }, goal: {}, removedFoods: [] },
+  };
+  const backend = new MemoryBackend();
+  backend.full = true;
+  const { store, read } = await start(saved, backend);
+  store.update<DayLog>("workout/2026-10-01", (d) => ({ ...d, sets: [] }));
+  store.update<FoodDay>("food/2026-10-01", (d) => ({ ...d, water: 750 }));
+  const records = [...store.overlay(await backend.readAll())].map(([id, value]) => ({ id, value }));
+  const file = readBackup(JSON.stringify(buildBackup(records, [], read)));
+  if (!file.ok) throw new Error(file.error);
+
+  // Restored on another device, old keys included, and started again there.
+  const target = new MemoryBackend();
+  const other = await RecordStore.open(target);
+  await other.mergeIn(file.records);
+  await other.writeMeta("copied", file.meta.copied);
+  const again = await start(saved, target);
+  check("such a backup does not copy the old data twice", [
+    again.store.view("workout")["2026-10-01"].sets.length, again.store.view("food")["2026-10-01"].water,
+  ], [0, 750]);
+}
+
+{
+  const { damaged, store } = await start({ "ironlog.days": { "2026-10-01": { ...NEW_DAY, sets: [NEW_DAY.sets[0], { weight: 80, reps: 5 }] }, "2026-10-02": NEW_DAY } });
+  check("a day that copies only in part is reported", [damaged, store.view("workout")["2026-10-01"].sets.length], [["workout/2026-10-01"], 1]);
+}
+
+{
   // Notes of the wrong shape, as an edited backup could bring in.
   const saved: Saved = { "ironlog.days": { "2026-10-01": NEW_DAY } };
   for (const value of [{}, null, "x", { signature: "s", source: { "ironlog.days": 5 } }]) {
@@ -314,4 +345,8 @@ const LEGACY: Saved = {
   check("and arrives", [quiet.store.view("doc").foods.map((f) => f.name), quiet.store.view("doc").goals.protein, quiet.store.view("doc").goals.kcal], [["Kefir"], 180, 2000]);
   const had = await start({ ...after, "macroJournal.v1": pantry, "ironlog.food.v1": { foods: pantry.foods, days: {}, goal: {}, removedFoods: [] } });
   check("but not when it came across", migrationAvailable(had.store, had.read), false);
+
+  // 1500 ml here as well, by coincidence, but none of the food.
+  const coincidence = await start({ ...after, "ironlog.food.v1": { foods: [], days: { "2025-06-01": { entries: [], water: 1500, bw: null, cans: 0 } }, goal: {}, removedFoods: [] } });
+  check("a matching glass of water does not hide missing meals", migrationAvailable(coincidence.store, coincidence.read), true);
 }

@@ -46,17 +46,34 @@ const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().t
  * Records arriving from elsewhere, rewritten so every set stays with its own
  * exercise. The name decides which that is: one id can stand for two exercises
  * (earlier versions made ids from names, and "RDL" and "R.D.L." shorten alike),
- * and one exercise can have two ids when it was added on two devices.
+ * and one exercise can have two ids when it was added on two devices. `logged`
+ * is every set already here.
  */
-export function separateExercises(records: Map<string, unknown>, here: Exercise[]): Map<string, unknown> {
+export function separateExercises(
+  records: Map<string, unknown>,
+  here: Exercise[],
+  logged: SetEntry[] = [],
+): Map<string, unknown> {
   const arriving = (records.get("doc/exercises") ?? []) as Exercise[];
-  const taken = new Set([...here, ...arriving].map((e) => e.id));
+  const taken = new Set([...[...here, ...arriving].map((e) => e.id), ...logged.map((s) => s.exerciseId)]);
+
+  // Sets can be here without their exercise: earlier versions deleted those, and
+  // they can be cleared. One arriving under the same id is only known to be
+  // theirs if some of the very same sets arrive with it.
+  const arrivingSets = new Map<string, string>();
+  for (const [id, value] of records) {
+    if (id.startsWith("workout/")) for (const s of (value as DayLog).sets) arrivingSets.set(s.id, s.exerciseId);
+  }
+  const strangers = new Set(logged.map((s) => s.exerciseId));
+  for (const e of here) strangers.delete(e.id);
+  for (const s of logged) if (arrivingSets.get(s.id) === s.exerciseId) strangers.delete(s.exerciseId);
+
   const renamed = new Map<string, string>();
   for (const exercise of arriving) {
     const holder = here.find((e) => e.id === exercise.id);
     if (holder && sameName(holder.name, exercise.name)) continue;
     let id = here.find((e) => sameName(e.name, exercise.name))?.id;
-    if (id === undefined && !holder) continue;
+    if (id === undefined && !holder && !strangers.has(exercise.id)) continue;
     while (id === undefined) {
       const free = `${exercise.id}-${uid().slice(0, 6)}`;
       if (!taken.has(free)) id = free;

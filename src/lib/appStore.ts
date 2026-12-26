@@ -14,7 +14,7 @@ export function appStore(): RecordStore {
   return store;
 }
 
-/** Old storage keys whose contents could not be parsed. They are left as they are. */
+/** Old storage keys that could not be parsed, and records copied from them only in part. The keys are left as they are. */
 export function unreadableKeys(): string[] {
   return unreadable;
 }

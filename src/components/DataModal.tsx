@@ -42,22 +42,28 @@ export function DataModal({ onClose }: Props) {
 
   async function restore(file: Loaded, mode: "add" | "replace") {
     setBusy(true);
+    let done = "";
     try {
       if (mode === "replace") {
         await appStore().replaceAll(file.records);
-        setMessage("Restored. This device now holds what was in the backup.");
+        done = "Restored. This device now holds what was in the backup.";
       } else {
         const { conflicts } = await appStore().mergeIn(file.records);
-        setMessage(
+        done =
           conflicts.length === 0
             ? "Restored everything that was missing."
-            : `Restored what was missing. ${plural(conflicts.length, "value", "values")} differed from what is here, and yours were kept.`,
-        );
+            : `Restored what was missing. ${plural(conflicts.length, "value", "values")} differed from what is here, and yours were kept.`;
       }
       setLoaded(null);
       // Only matters to someone who never imported the original build's data. The
-      // log itself is already back, so a failure here is not worth an alarm.
-      await restoreOriginals(appStore(), file.originals, file.meta).catch(() => undefined);
+      // log itself is already back, so this is an addition to the message.
+      const old = await restoreOriginals(appStore(), file.originals, file.meta).catch(() => "failed" as const);
+      if (old === "left out") {
+        done += " The backup also has data from the original version of Ironlog that was never imported. This device already has old data of its own, so that part is still only in the file. To get it, restore the file in a browser that has never had Ironlog, and import it there.";
+      } else if (old === "failed") {
+        done += " The backup also carries data from an older version, which this browser had no room for. It is still in the file.";
+      }
+      setMessage(done);
     } catch (cause) {
       if (cause instanceof UncheckedError) {
         setLoaded(null);

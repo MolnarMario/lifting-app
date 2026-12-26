@@ -28,6 +28,8 @@ export function StoreBanners() {
   const [readabilityNoted, setReadabilityNoted] = useState(false);
   const { unsaved, copyFailed, unopened, error, conflicts, damaged } = status;
   const unreadable = unreadableKeys();
+  // Storage keys mean nothing to the user; the days and lists in them do.
+  const partly = [...new Set([...damaged, ...unreadable.filter((id) => id.includes("/"))])];
 
   return (
     <>
@@ -102,7 +104,7 @@ export function StoreBanners() {
           }
         >
           Some saved data could not be read
-          {damaged.length > 0 && `: ${damaged.slice(0, 4).map(describeRecord).join(", ")}`}. The original
+          {partly.length > 0 && `: ${partly.slice(0, 4).map(describeRecord).join(", ")}`}. The original
           is untouched, and a backup file includes it.
         </Banner>
       )}

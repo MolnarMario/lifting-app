@@ -181,7 +181,7 @@ const ENERGY = /energ|\bcalorii\b|\bcalories\b/;
 /** Tolerant of the letter swaps OCR makes inside the keywords themselves. */
 const ROWS: { key: Exclude<MacroKey, "kcal">; pattern: RegExp }[] = [
   { key: "fat", pattern: /gr[a4]s[i1]m|lipide|\bzsir\b|\bfat\b/ },
-  { key: "carbs", pattern: /g[li1]ucide|carbohidrat|carbohydrate|szenhidrat/ },
+  { key: "carbs", pattern: /g[li1]ucide|carbohidrat|carbohydrate|\bcarbs\b|szenhidrat/ },
   { key: "fiber", pattern: /f[i1l]br|f[i1l]ber|\brost\b/ },
   { key: "protein", pattern: /prote[i1l]n|feherje/ },
 ];
@@ -404,17 +404,19 @@ function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | nu
   if (!SERVING.test(text)) return null;
   const word = "(?:serving|portion|portie|portia)\\b";
   const amount = "([\\dloi][\\dloi.,]*)\\s*(g|ml)\\b";
-  // "Serving size 2/3 cup (55 g)", "per portie (30 g)", "per 30 g serving". An
-  // amount that belongs to a nutrient, as in "per serving Total Fat 3 g" or
-  // "Fat 3 g per serving", is not the serving's.
-  const plain = `(?:(?!${NUTRIENT})[^\\n])*?`;
   const first = (pattern: string) => new RegExp(pattern, "m").exec(text);
+  // Only what is plainly the size of a serving counts: a wrong one turns every
+  // number wrong without a word, while none at all makes the scanner ask. So a
+  // line may hold nothing but heading words before it. "Omega 3 1 g per serving"
+  // is that nutrient's.
+  const head = "(?:[^a-z\\n]|\\b(?:amount|per|pe|la|of?|in|one|about|for|pentru|and|si|nutrition\\w*|nutritional\\w*|facts|information|informatii|declaratie|valo\\w*|values?|medii|average|typical|calori\\w*|energ\\w*|kcal|kj|servings|portii|container|g|ml)\\b)*?";
   const match =
-    // A stated size first: "4 servings per container (120 g)" may come before it.
-    first(`\\bserving size\\b${plain}${amount}`) ??
-    first(`^${plain}\\b${word}${plain}${amount}`) ??
-    first(`\\b${word}\\s*\\(\\s*${amount}`) ??
-    first(`(?:^${plain}|\\b(?:per|pe|la) |\\()${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`);
+    // "Serving size 2/3 cup (55 g)", before anything else: "4 servings per container (120 g)" may come first.
+    first(`\\bserving size\\b(?:(?!${NUTRIENT})[^\\n])*?${amount}`) ??
+    // "per portie (30 g)", "Calories per serving (30 g)"
+    first(`^${head}\\b${word}(?:[^a-z\\n]|\\b(?:de|is|about|cca)\\b)*?${amount}`) ??
+    // "per 30 g serving"
+    first(`^${head}${amount}\\s*${word}`);
   const size = match === null ? null : parseNumber(repairDigits(match[1]));
   return { size: size !== null && size > 0 ? size : null, unit: match?.[2] === "ml" ? "ml" : "g" };
 }
