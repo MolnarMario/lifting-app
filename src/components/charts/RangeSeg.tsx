@@ -1,4 +1,4 @@
-import { addDays, todayKey } from "../../lib/format";
+import { addDays } from "../../lib/format";
 import type { Range } from "../../lib/stats";
 
 export type RangeKey = "4w" | "12w" | "6m" | "all";
@@ -21,14 +21,16 @@ export function isRangeKey(value: unknown): value is RangeKey {
  * has anything in it — passed in rather than guessed, since only the caller
  * knows which module's data is on screen.
  *
- * The range always ends today: a chart that quietly stopped last Tuesday would
+ * The range always ends today, passed in as `to`: a chart that quietly stopped last Tuesday would
  * hide the very gap it exists to show.
  */
-export function resolveRange(key: RangeKey, earliest: string | null): Range {
-  const to = todayKey();
+export function resolveRange(key: RangeKey, earliest: string | null, to: string): Range {
   const option = OPTIONS.find((o) => o.key === key) ?? OPTIONS[1];
 
-  if (option.days === null) return { from: earliest ?? addDays(to, -27), to };
+  if (option.days === null) {
+    // Everything logged so far may be planned for later.
+    return { from: earliest !== null && earliest <= to ? earliest : addDays(to, -27), to };
+  }
   return { from: addDays(to, -(option.days - 1)), to };
 }
 

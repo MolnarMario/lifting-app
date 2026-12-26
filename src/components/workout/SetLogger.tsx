@@ -4,17 +4,25 @@ import { NumberField } from "../NumberField";
 import { ExercisePicker } from "./ExercisePicker";
 import { KNEE_GEAR } from "../../data/exercises";
 import { convert, decimalInput, fromKg, toKg, roundKg, uid, formatWeight } from "../../lib/format";
-import type { Exercise, IntensityType, SetEntry, Stance, Unit } from "../../lib/types";
-import type { Maxes } from "../../hooks/useMaxes";
+import { same } from "../../lib/merge";
+import type { Exercise, IntensityType, Maxes, SetEntry, Stance, Unit } from "../../lib/types";
 
 interface Props {
   unit: Unit;
+  /** What the picker offers. */
   library: Exercise[];
+  /** Every definition, for a set whose exercise has since been removed. */
+  catalog: Exercise[];
   maxes: Maxes;
+  /** The set being edited, as it was when editing began. */
   editing: SetEntry | null;
+  /** The same set as it is saved now; null once it is gone. */
+  latest: SetEntry | null;
   onAdd: (sets: SetEntry[]) => void;
   onUpdate: (set: SetEntry) => void;
   onCancelEdit: () => void;
+  /** Start over from the saved version of the set. */
+  onReload: (set: SetEntry) => void;
 }
 
 const RPE_VALUES = [6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10];
@@ -27,6 +35,19 @@ function maxForExercise(exerciseId: string, maxes: Maxes): number | null {
   return null;
 }
 
+/** Earlier versions deleted definitions outright. What the set recorded says enough to edit it. */
+function standIn(set: SetEntry): Exercise {
+  return {
+    id: set.exerciseId,
+    name: "Unknown exercise",
+    group: "Other",
+    hasStance: set.stance !== undefined,
+    belt: set.beltless !== undefined,
+    straps: set.straps !== undefined,
+    kneeGear: typeof set.kneeGear === "string",
+  };
+}
+
 function displayWeight(kg: number, unit: Unit): string {
   return String(Math.round(fromKg(kg, unit) * 100) / 100);
 }
@@ -34,11 +55,14 @@ function displayWeight(kg: number, unit: Unit): string {
 export function SetLogger({
   unit,
   library,
+  catalog,
   maxes,
   editing,
+  latest,
   onAdd,
   onUpdate,
   onCancelEdit,
+  onReload,
 }: Props) {
   const [exerciseId, setExerciseId] = useState<string | null>(null);
   const [weight, setWeight] = useState("");
@@ -48,14 +72,19 @@ export function SetLogger({
   const [intensityType, setIntensityType] = useState<IntensityType>("none");
   const [intensityValue, setIntensityValue] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  /** The count was cleared because the new exercise measures something else. */
+  const [recount, setRecount] = useState(false);
   const [beltless, setBeltless] = useState(false);
   const [straps, setStraps] = useState(false);
   const [kneeGear, setKneeGear] = useState<string>(KNEE_GEAR[0].value);
 
   const isEditing = editing !== null;
 
+  // `editing` is a snapshot, so this runs once per set opened, not each time the
+  // saved set changes underneath the draft.
   useEffect(() => {
     if (!editing) return;
+    setRecount(false);
     setExerciseId(editing.exerciseId);
     setWeight(displayWeight(editing.weight, unit));
     setReps(String(editing.reps));
@@ -70,7 +99,13 @@ export function SetLogger({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing]);
 
-  const exercise = library.find((e) => e.id === exerciseId) ?? null;
+  const ownExercise = editing !== null && editing.exerciseId === exerciseId;
+  const exercise =
+    (ownExercise ? catalog : library).find((e) => e.id === exerciseId) ?? (ownExercise ? standIn(editing) : null);
+  // What the set recorded beats what the exercise says now.
+  const isTimed = (e: Exercise | null) =>
+    (editing?.measure && editing.exerciseId === e?.id ? editing.measure === "seconds" : e?.timed) ?? false;
+  const timed = isTimed(exercise);
 
   const weightNum = Number(weight);
   const repsNum = Number(reps);
@@ -102,8 +137,12 @@ export function SetLogger({
    * percentage, picking the lift) rather than from an effect: an effect also
    * fires when a saved set is opened for editing, and would overwrite the
    * weight actually lifted with today's percentage of today's max.
+   *
+   * A set being edited is never recalculated: its weight is a record of what
+   * was lifted. The button under the percentage does it on request.
    */
   function fillFromPercent(liftId: string | null, pctText: string) {
+    if (isEditing) return;
     const max = liftId === null ? null : maxForExercise(liftId, maxes);
     const pct = Number(pctText);
     if (intensityType !== "pct" || max === null || pctText.trim() === "" || !(pct > 0) || pct > 200) return;
@@ -112,8 +151,7 @@ export function SetLogger({
 
   // A new max for the lift already on screen is a change to the request too,
   // so the weight follows it. Only when the lift itself stayed the same: a lift
-  // change comes from picking (handled there) or from opening a saved set,
-  // which must keep the weight it was lifted at.
+  // change comes from picking, which is handled there.
   const lastMax = useRef({ exerciseId, max: relevantMax });
   useEffect(() => {
     const prev = lastMax.current;
@@ -136,7 +174,19 @@ export function SetLogger({
     });
   }, [unit]);
 
+  function pick(next: Exercise) {
+    // 60 seconds is not 60 reps.
+    if (isTimed(next) !== timed && exercise !== null && reps.trim() !== "") {
+      setReps("");
+      setRecount(true);
+    }
+    setExerciseId(next.id);
+    fillFromPercent(next.id, intensityValue);
+    setPickerOpen(false);
+  }
+
   function reset() {
+    setRecount(false);
     setWeight("");
     setReps("");
     setSetCount("1");
@@ -148,6 +198,7 @@ export function SetLogger({
       exerciseId: exercise!.id,
       weight: roundKg(toKg(weightNum, unit)),
       reps: repsNum,
+      measure: timed ? ("seconds" as const) : ("reps" as const),
       intensityType,
       intensityValue: intensityType === "none" ? null : intensityNum,
       ...(exercise!.hasStance ? { stance } : {}),
@@ -161,7 +212,12 @@ export function SetLogger({
     if (!canSubmit) return;
 
     if (editing) {
-      onUpdate({ ...editing, ...buildBase() });
+      // Built from scratch around the ids: anything carried over from the old set
+      // could belong to the exercise it used to be. If it still is that exercise,
+      // gear the form does not offer for it is part of the record and stays.
+      const { stance, beltless, straps, kneeGear } = editing;
+      const recorded = ownExercise ? { stance, beltless, straps, kneeGear } : {};
+      onUpdate({ id: editing.id, groupId: editing.groupId, ...recorded, ...buildBase() });
       return;
     }
 
@@ -199,12 +255,15 @@ export function SetLogger({
         </div>
 
         <div className="field">
-          <span className="field-label">{exercise?.timed ? "Seconds" : "Reps"}</span>
+          <span className="field-label">{timed ? "Seconds" : "Reps"}</span>
           <NumberField
-            label={exercise?.timed ? "Seconds held" : "Reps"}
+            label={timed ? "Seconds held" : "Reps"}
             value={reps}
-            onChange={setReps}
-            step={exercise?.timed ? 5 : 1}
+            onChange={(next) => {
+              setReps(next);
+              setRecount(false);
+            }}
+            step={timed ? 5 : 1}
             placeholder="0"
           />
         </div>
@@ -216,6 +275,12 @@ export function SetLogger({
           </div>
         )}
       </div>
+
+      {recount && (
+        <p className="hint" role="status">
+          {exercise?.name} is counted in {timed ? "seconds" : "reps"}. Enter how many.
+        </p>
+      )}
 
       {exercise?.hasStance && (
         <div className="intensity">
@@ -346,6 +411,18 @@ export function SetLogger({
           <p className="hint">
             {intensityNum}% of your {exercise?.name.toLowerCase()} max is{" "}
             {formatWeight(impliedWeight, unit)} {unit}.
+            {isEditing && Math.abs(impliedWeight - weightNum) >= 0.01 && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  className="mc-ub"
+                  onClick={() => setWeight(String(Math.round(impliedWeight * 100) / 100))}
+                >
+                  Use that weight
+                </button>
+              </>
+            )}
           </p>
         )}
       </div>
@@ -362,6 +439,21 @@ export function SetLogger({
           </div>
         </div>
 
+        {editing !== null && !same(latest, editing) && (
+          <div className="warn-banner info" role="status">
+            <div className="warn-text">
+              {latest === null
+                ? "This set was deleted in another tab. Saving puts it back."
+                : "This set was changed in another tab while you were editing. Saving replaces that change."}
+              <div className="warn-actions">
+                <button className="btn btn-ghost" onClick={() => (latest === null ? onCancelEdit() : onReload(latest))}>
+                  {latest === null ? "Leave it deleted" : "Load the other version"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {body}
 
         <div className="add-bar">
@@ -377,11 +469,7 @@ export function SetLogger({
           <ExercisePicker
             library={library}
             selectedId={exerciseId}
-            onPick={(ex) => {
-              setExerciseId(ex.id);
-              fillFromPercent(ex.id, intensityValue);
-              setPickerOpen(false);
-            }}
+            onPick={pick}
             onClose={() => setPickerOpen(false)}
           />
         )}
@@ -412,11 +500,7 @@ export function SetLogger({
         <ExercisePicker
           library={library}
           selectedId={exerciseId}
-          onPick={(ex) => {
-            setExerciseId(ex.id);
-            fillFromPercent(ex.id, intensityValue);
-            setPickerOpen(false);
-          }}
+          onPick={pick}
           onClose={() => setPickerOpen(false)}
         />
       )}

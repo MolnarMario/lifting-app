@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { TabList, TabPanel } from "../TabList";
+import { UndoBar } from "../UndoBar";
 import { DateBar } from "./DateBar";
 import { SetLogger } from "./SetLogger";
 import { LogTable } from "./LogTable";
@@ -8,14 +10,19 @@ import { NotesCard } from "./NotesCard";
 import { ExercisesPane } from "./ExercisesPane";
 import { MonthCalendar } from "./MonthCalendar";
 import { ProgressPane } from "./ProgressPane";
+import type { VolumeScope } from "./ProgressPane";
 import { useDays } from "../../hooks/useDays";
 import { useLibrary } from "../../hooks/useLibrary";
 import { useMaxes } from "../../hooks/useMaxes";
-import { todayKey } from "../../lib/format";
+import { useToday } from "../../hooks/useToday";
+import { putBack, useUndo } from "../../hooks/useUndo";
+import { exerciseOf } from "../../lib/library";
 import type { ReadinessKey, SetEntry, Unit } from "../../lib/types";
 
 interface Props {
   unit: Unit;
+  /** False while another tab is showing. */
+  active: boolean;
   onLoadOnBar: (weight: number) => void;
 }
 
@@ -28,17 +35,42 @@ const PANES: { key: Pane; label: string }[] = [
   { key: "exercises", label: "Exercises" },
 ];
 
-export function WorkoutTab({ unit, onLoadOnBar }: Props) {
+/** A set open for editing, as it was when it was opened, and the day it belongs to. */
+interface Editing {
+  date: string;
+  original: SetEntry;
+}
+
+export function WorkoutTab({ unit, active, onLoadOnBar }: Props) {
   const [pane, setPane] = useState<Pane>("today");
-  const [date, setDate] = useState(todayKey());
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [volumeScope, setVolumeScope] = useState<VolumeScope>("all");
+  // Null means "whatever today is". Any other date was picked on purpose and
+  // stays put past midnight, as does the day of a set being edited.
+  const [picked, setPicked] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const today = useToday();
+  const date = picked ?? editing?.date ?? today;
 
   const { days, getDay, updateDay } = useDays();
-  const { library, removed, addExercise, removeExercise, restoreHidden } = useLibrary();
+  const { active: library, catalog, removed, addExercise, setRemoved } = useLibrary();
   const [maxes] = useMaxes();
+  const { undo, offerUndo, dismissUndo } = useUndo();
 
   const day = getDay(date);
-  const editing = day.sets.find((s) => s.id === editingId) ?? null;
+  const latest = useMemo(
+    () => (editing === null ? null : (day.sets.find((s) => s.id === editing.original.id) ?? null)),
+    [day.sets, editing],
+  );
+
+  function goTo(next: string) {
+    setPicked(next === today ? null : next);
+    setEditing(null);
+  }
+
+  function openDay(next: string) {
+    goTo(next);
+    setPane("today");
+  }
 
   function addSets(newSets: SetEntry[]) {
     updateDay(date, (d) => ({ ...d, sets: [...d.sets, ...newSets] }));
@@ -47,14 +79,22 @@ export function WorkoutTab({ unit, onLoadOnBar }: Props) {
   function updateSet(next: SetEntry) {
     updateDay(date, (d) => ({
       ...d,
-      sets: d.sets.map((s) => (s.id === next.id ? next : s)),
+      // Another tab may have deleted it meanwhile; saving puts it back.
+      sets: d.sets.some((s) => s.id === next.id) ? d.sets.map((s) => (s.id === next.id ? next : s)) : [...d.sets, next],
     }));
-    setEditingId(null);
+    setEditing(null);
   }
 
   function deleteSet(id: string) {
+    const index = day.sets.findIndex((s) => s.id === id);
+    const set = day.sets[index];
+    if (!set) return;
     updateDay(date, (d) => ({ ...d, sets: d.sets.filter((s) => s.id !== id) }));
-    if (editingId === id) setEditingId(null);
+    if (editing?.original.id === id) setEditing(null);
+    offerUndo({
+      label: `${exerciseOf(set.exerciseId, catalog).name} set removed`,
+      run: () => updateDay(date, (d) => ({ ...d, sets: putBack(d.sets, set, index) })),
+    });
   }
 
   function setReadiness(key: ReadinessKey, value: number) {
@@ -63,76 +103,53 @@ export function WorkoutTab({ unit, onLoadOnBar }: Props) {
 
   return (
     <>
-      <div className="mc-tabs" role="tablist" aria-label="Workout sections">
-        {PANES.map(({ key, label }) => (
-          <button
-            key={key}
-            role="tab"
-            aria-selected={pane === key}
-            className={pane === key ? "mc-tab on" : "mc-tab"}
-            onClick={() => setPane(key)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      <TabList id="workout" label="Workout sections" tabs={PANES} value={pane} onChange={setPane} className="mc-tabs" tabClass="mc-tab" />
 
-      {pane === "calendar" && (
-        <MonthCalendar
-          days={days}
-          library={library}
-          unit={unit}
-          onOpenDay={(next) => {
-            setDate(next);
-            setEditingId(null);
-            setPane("today");
-          }}
-        />
-      )}
+      <TabPanel id="workout" tab={pane}>
+      {pane === "calendar" && <MonthCalendar days={days} catalog={catalog} unit={unit} onOpenDay={openDay} />}
 
-      {pane === "progress" && (
+      {/* Long ranges make this the heaviest thing in the app, so it is not kept
+          up behind another tab. Its settings outlive it. */}
+      {pane === "progress" && active && (
         <ProgressPane
           days={days}
           library={library}
+          catalog={catalog}
           maxes={maxes}
           unit={unit}
-          onOpenDay={(next) => {
-            setDate(next);
-            setEditingId(null);
-            setPane("today");
-          }}
+          today={today}
+          volumeScope={volumeScope}
+          onVolumeScopeChange={setVolumeScope}
+          onOpenDay={openDay}
         />
       )}
 
       {pane === "exercises" && (
         <ExercisesPane
           library={library}
-          hiddenCount={removed.length}
+          removed={removed}
           onAdd={addExercise}
-          onRemove={removeExercise}
-          onRestoreHidden={restoreHidden}
+          onRemove={(id) => setRemoved(id, true)}
+          onRestore={(id) => setRemoved(id, false)}
         />
       )}
 
       {pane !== "today" ? null : (
       <div className="stagger">
-      <DateBar
-        date={date}
-        onDateChange={(next) => {
-          setDate(next);
-          setEditingId(null);
-        }}
-      />
+      <DateBar date={date} today={today} onDateChange={goTo} />
 
       {!editing && (
         <SetLogger
           unit={unit}
           library={library}
+          catalog={catalog}
           maxes={maxes}
           editing={null}
+          latest={null}
           onAdd={addSets}
           onUpdate={updateSet}
-          onCancelEdit={() => setEditingId(null)}
+          onCancelEdit={() => setEditing(null)}
+          onReload={() => undefined}
         />
       )}
 
@@ -148,10 +165,10 @@ export function WorkoutTab({ unit, onLoadOnBar }: Props) {
 
         <LogTable
           sets={day.sets}
-          library={library}
+          catalog={catalog}
           unit={unit}
-          editingId={editingId}
-          onEdit={(s) => setEditingId(s.id)}
+          editingId={editing?.original.id ?? null}
+          onEdit={(s) => setEditing({ date, original: s })}
           onDelete={deleteSet}
           onLoadOnBar={onLoadOnBar}
         />
@@ -160,11 +177,14 @@ export function WorkoutTab({ unit, onLoadOnBar }: Props) {
           <SetLogger
             unit={unit}
             library={library}
+            catalog={catalog}
             maxes={maxes}
-            editing={editing}
+            editing={editing.original}
+            latest={latest}
             onAdd={addSets}
             onUpdate={updateSet}
-            onCancelEdit={() => setEditingId(null)}
+            onCancelEdit={() => setEditing(null)}
+            onReload={(set) => setEditing({ date, original: set })}
           />
         )}
       </div>
@@ -195,6 +215,9 @@ export function WorkoutTab({ unit, onLoadOnBar }: Props) {
       />
       </div>
       )}
+      </TabPanel>
+
+      <UndoBar undo={undo} onDismiss={dismissUndo} />
     </>
   );
 }

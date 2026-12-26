@@ -1,16 +1,5 @@
 import { normalizeText, parseLabel, parseNumber } from "./label.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 /** The five numbers the pantry actually stores, in a fixed order for comparison. */
 function macros(text: string) {
@@ -80,6 +69,57 @@ check(
   macros("Calories 200\nTotal Fat 12g\nSaturated Fat 3.5g\nTrans Fat 0g\nProtein 5g"),
   [200, 5, 0, 12, 0],
 );
+
+// --- the daily reference is not the food's -----------------------------------
+
+check("a reference intake under the calories is left out", [
+  macros("Calories 120\nDaily intake reference: 2000 kcal\nProtein 5g")[0],
+  macros("Calories 120\nBased on a daily need of 2000 kcal\nProtein 5g")[0],
+  macros("Valoare energetica 500 kJ / 120 kcal\nDoza zilnica de referinta 8400 kJ / 2000 kcal\nProteine 5 g")[0],
+  macros("Valoare energetica 120\nAportul de referinta al unui adult obisnuit (8400 kJ/2000 kcal)\nProteine 5 g")[0],
+], [120, 120, 120, 120]);
+check("nor does it stand in for calories that were not read", parseLabel("Protein 5g\nReference intake 2000 kcal").found.kcal, false);
+check("a calorie row cut before its unit still carries on", macros("Calorii 1966\nkJ / 469 kcal\nProteine 6 g")[0], 469);
+
+// --- a nutrient's grams are not the serving's --------------------------------
+
+const servingOf = (text: string) => [parseLabel(text).basis, parseLabel(text).servingSize];
+check("a joined header and row leave the serving size unknown", [
+  servingOf("Amount per serving Calories 120 Total Fat 3 g"),
+  servingOf("Amount per serving\nCalories 120\nTotal Fat 3 g per serving"),
+], [["serving", null], ["serving", null]]);
+check("the container is not the serving", [
+  servingOf("4 servings per container (120 g)\nServing size (30 g)\nCalories 100"),
+  servingOf("4 servings per container (120 g)\nAmount per serving\nCalories 100"),
+], [["serving", 30], ["serving", null]]);
+check("a serving size on a joined line is still read", [
+  servingOf("Serving size 2/3 cup (55 g) Amount per serving Calories 230 Total Fat 8 g"),
+  servingOf("Calories per 30 g serving 120\nTotal Fat 3 g"),
+  servingOf("Nutrition per 30 g serving\nCalories 120"),
+], [["serving", 55], ["serving", 30], ["serving", 30]]);
+
+check("a serving size on the calorie row is not its value", [
+  "Calories per 30 g serving 120", "Calories per serving (30 g) 120", "Calories per 30 g serving\n120",
+].map((row) => macros(`${row}\nTotal Fat 3 g\nProtein 6 g`)), Array(3).fill([400, 20, 0, 10, 0]));
+check("nor is a nutrient's own amount the serving", servingOf("Calories 120\nTotal Fat per serving 3 g"), ["serving", null]);
+check("a claim that only looks like a serving size is left for the user", [
+  "Amount per serving\nCalories 120\nFat 5 g\nCarbs 20g per serving",
+  "Amount per serving\nCalories 120\nOmega 3 1 g per serving",
+  "Amount per serving\nCalories 120\nCreatine per serving 5 g",
+  "Amount per serving\nCalories 120\nTotal Fat\n3 g per serving",
+  "Per serving 5 g of protein\nCalories 150",
+  "Per serving 5 g creatine\nCalories 150",
+].map(servingOf), Array(6).fill(["serving", null]));
+check("the usual ways to state one still work", [
+  "per portie (30 g)", "Valori medii pe portie de 30 g", "1 portie = 30 g", "Nutrition per 30 g portion", "Serving size: 1 scoop (30 g)", "per serving 30 g Calories 120",
+].map((line) => servingOf(`${line}\nCalories 120`)), Array(6).fill(["serving", 30]));
+check("letters in a food's name are not an amount", [
+  servingOf("Serving size 1 fig (40 g)\nCalories 30"), servingOf("Serving size 1 oil g\nCalories 30"),
+], [["serving", 40], ["serving", null]]);
+check("nor are they calories", macros("Energie valori kcal 469\nProteine 6 g")[0], 469);
+check("energy per serving is compared like for like",
+  parseLabel("per portie (30 g)\nValoare energetica 502 kJ / 120 kcal\nGrasimi 6 g\nGlucide 13,5 g\nProteine 3 g").warnings,
+  ["The label is per 30 g serving; the values below were rescaled to 100."]);
 
 // --- two columns: per 100 g and per portion ----------------------------------
 
@@ -309,13 +349,38 @@ check(
   true,
 );
 
+// --- energy split across lines -------------------------------------------------
+
+check("units win over the first bare number", macros("Energy\n840 kJ / 200 kcal\nFat 5 g")[0], 200);
+check("a number cut off from its unit", macros("Energy 840\nkJ / 200 kcal\nFat 5 g")[0], 200);
+check("each unit on its own line", macros("Valoare energetica\n840 kJ\n200 kcal\nGrasimi 5 g")[0], 200);
+check("units in the label, values after", macros("Energy (kJ/kcal) 840/200\nFat 5 g")[0], 200);
+check("the same with a portion column", macros("per 100 g per portion (30 g)\nEnergy (kJ/kcal) 840 200 252 60\nFat 5 g 1.5 g")[0], 200);
+check("a lone kJ in the label is not calories", macros("Energy (kJ) 840\nFat 5 g")[0], 200.76);
+check("the next row's number is not energy", parseLabel("Energy\nFat 5 g").found.kcal, false);
+
+// --- servings ------------------------------------------------------------------
+
+const noWeight = parseLabel("Nutrition Facts\nAmount per serving\nCalories 120\nProtein 3g");
+check("a serving with no weight is left unresolved", [noWeight.basis, noWeight.servingSize, noWeight.fields.kcal], ["serving", null, 120]);
+const sized = (text: string) => {
+  const { basis, servingSize, type, fields } = parseLabel(text);
+  return [basis, servingSize, type, fields.kcal];
+};
+check("us serving in cups and grams", sized("Serving size 2/3 cup (30g)\nAmount per serving\nCalories 120"), ["serving", 30, "solid", 400]);
+check("ro portion header", sized("Valori nutritionale per portie (30 g)\nValoare energetica 120 kcal"), ["serving", 30, "solid", 400]);
+check("weight ahead of the word", sized("Typical values per 30 g serving\nEnergy 120 kcal"), ["serving", 30, "solid", 400]);
+check("a drink by the serving", sized("Serving size 250 ml\nAmount per serving\nCalories 100"), ["serving", 250, "liquid", 40]);
+check("a label with both columns stays per 100", sized("per 100 g   per portie (30 g)\nValoare energetica 400 kcal 120 kcal"), ["per100", null, "solid", 400]);
+
+// --- a real 100 g ----------------------------------------------------------------
+
+check("sugar really is 100 g of carbs", macros("Typical values per 100 g\nEnergy 1700 kJ / 400 kcal\nCarbohydrates 100g\nProtein 0 g"), [400, 0, 100, 0, 0]);
+check("and that 100 g does not declare the basis", sized("Amount per serving\nCalories 400\nCarbohydrates 100g")[0], "serving");
+check("a basis restated on a row is still dropped", macros("Proteine per 100 g 12 g")[1], 12);
+
 // --- nothing to read ---------------------------------------------------------
 
 check("empty input yields zeroes", macros(""), [0, 0, 0, 0, 0]);
 check("empty input finds nothing", parseLabel("").found.kcal, false);
 check("garbage does not throw", macros("qwerty asdf 12345"), [0, 0, 0, 0, 0]);
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without pulling
-// node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} label test failure(s)`);

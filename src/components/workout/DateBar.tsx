@@ -1,13 +1,14 @@
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
-import { addDays, formatDateLong, formatDateShort, todayKey } from "../../lib/format";
+import { addDays, formatDateLong, formatDateShort, isPlausibleDate } from "../../lib/format";
 
 interface Props {
   date: string;
+  today: string;
   onDateChange: (next: string) => void;
 }
 
-export function DateBar({ date, onDateChange }: Props) {
-  const isToday = date === todayKey();
+export function DateBar({ date, today, onDateChange }: Props) {
+  const isToday = date === today;
 
   return (
     <div className="datebar">
@@ -27,7 +28,8 @@ export function DateBar({ date, onDateChange }: Props) {
           value={date}
           aria-label="Pick a date"
           onChange={(e) => {
-            if (e.target.value) onDateChange(e.target.value);
+            // A year still being typed arrives as the year 2, then 20, then 202.
+            if (isPlausibleDate(e.target.value)) onDateChange(e.target.value);
           }}
         />
       </div>
@@ -37,7 +39,7 @@ export function DateBar({ date, onDateChange }: Props) {
       </button>
 
       {!isToday && (
-        <button className="today-btn" onClick={() => onDateChange(todayKey())}>
+        <button className="today-btn" onClick={() => onDateChange(today)}>
           Today
         </button>
       )}

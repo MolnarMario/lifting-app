@@ -1,4 +1,4 @@
-import type { Unit } from "./types";
+import type { DayLog, Unit } from "./types.ts";
 
 const KG_PER_LB = 0.45359237;
 
@@ -59,6 +59,23 @@ export function durationBetween(start: string, end: string): number | null {
   return b >= a ? b - a : b + 24 * 60 - a;
 }
 
+/** A session's length in minutes: the one typed in, or else worked out from the clock times. */
+export function sessionMinutes(day: Pick<DayLog, "manualDurationMin" | "sessionStart" | "sessionEnd">): number | null {
+  return day.manualDurationMin ?? durationBetween(day.sessionStart, day.sessionEnd);
+}
+
+/**
+ * The earliest date the app will go to. A date field reports a half-typed year
+ * as the year 2 or 20, and a chart drawn from there to today would have
+ * hundreds of thousands of days in it.
+ */
+const EARLIEST = "1970-01-01";
+
+/** A real calendar date in a year someone could have trained in. */
+export function isPlausibleDate(key: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(key) && key >= EARLIEST && key < "2200" && dateKey(keyToDate(key)) === key;
+}
+
 export function dateKey(d: Date): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -81,21 +98,41 @@ export function addDays(key: string, delta: number): string {
   return dateKey(d);
 }
 
+/** Calendar column heads. Weeks run Monday to Sunday everywhere in the app. */
+export const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/** One month laid out for a Monday-first grid, with null for the blanks before the 1st. */
+export function monthGrid(year: number, month: number): (string | null)[] {
+  const lead = (new Date(year, month, 1).getDay() + 6) % 7;
+  const total = new Date(year, month + 1, 0).getDate();
+  return [
+    ...new Array<null>(lead).fill(null),
+    ...Array.from({ length: total }, (_, i) => dateKey(new Date(year, month, i + 1))),
+  ];
+}
+
 const WEEKDAY_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTH_LONG = [
+export const MONTHS = [
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December",
 ];
 
 export function formatDateLong(key: string): string {
   const d = keyToDate(key);
-  if (key === todayKey()) return `Today, ${MONTH_LONG[d.getMonth()]} ${d.getDate()}`;
-  return `${WEEKDAY_LONG[d.getDay()]}, ${MONTH_LONG[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+  if (key === todayKey()) return `Today, ${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  return `${WEEKDAY_LONG[d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
 
-export function formatDateShort(key: string): string {
+export function formatDateShort(key: string, withYear = false): string {
   const d = keyToDate(key);
-  return `${MONTH_LONG[d.getMonth()].slice(0, 3)} ${d.getDate()}`;
+  const short = `${MONTHS[d.getMonth()].slice(0, 3)} ${d.getDate()}`;
+  return withYear ? `${short}, ${d.getFullYear()}` : short;
+}
+
+/** Short dates for a span, carrying the year only when the span covers more than one. */
+export function dateLabeler(from: string, to: string): (key: string) => string {
+  const withYear = from.slice(0, 4) !== to.slice(0, 4);
+  return (key) => formatDateShort(key, withYear);
 }
 
 export function formatDuration(min: number): string {

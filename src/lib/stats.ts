@@ -8,8 +8,8 @@
  */
 
 import { DEFAULT_EXERCISES } from "../data/exercises.ts";
-import { estimate1RM } from "./format.ts";
-import { ateSomething, dayKcal, totalsFor } from "./food.ts";
+import { estimate1RM, isPlausibleDate, sessionMinutes } from "./format.ts";
+import { ateSomething, dayKcal, dayTotals } from "./food.ts";
 import type { FoodDay, FoodGoals } from "./food.ts";
 import type { DayLog, Exercise, SetEntry } from "./types.ts";
 import { READINESS_KEYS } from "./types.ts";
@@ -32,29 +32,17 @@ export interface WeekBucket<T> {
 
 const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0);
 
-/** Session duration in minutes, manual entry winning over the clock times. */
-function sessionMinutes(day: DayLog): number | null {
-  if (day.manualDurationMin !== null) return day.manualDurationMin;
-  const m = /^(\d{1,2}):(\d{2})$/;
-  const a = m.exec(day.sessionStart);
-  const b = m.exec(day.sessionEnd);
-  if (!a || !b) return null;
-  const start = Number(a[1]) * 60 + Number(a[2]);
-  const end = Number(b[1]) * 60 + Number(b[2]);
-  return end >= start ? end - start : end + 24 * 60 - start;
-}
-
 /** Whether a set is a timed hold, whose `reps` are seconds rather than reps. */
-export type IsTimed = (exerciseId: string) => boolean;
+export type IsTimed = (set: SetEntry) => boolean;
 
 /**
- * Builds an IsTimed from the library, for the callers that have one. Built-ins
- * are always included: hiding the plank takes it out of the library, but its
- * old sets are still holds, and their seconds must not turn back into reps.
+ * Builds an IsTimed. What the set itself recorded wins; older sets that did not
+ * record it go by their exercise. Pass the full catalog, removed exercises
+ * included: taking a hold out of the pickers does not make its old sets reps.
  */
-export function timedIn(library: Exercise[]): IsTimed {
-  const timed = new Set([...DEFAULT_EXERCISES, ...library].filter((e) => e.timed).map((e) => e.id));
-  return (id) => timed.has(id);
+export function timedIn(catalog: Exercise[]): IsTimed {
+  const timed = new Set([...DEFAULT_EXERCISES, ...catalog].filter((e) => e.timed).map((e) => e.id));
+  return (set) => (set.measure === undefined ? timed.has(set.exerciseId) : set.measure === "seconds");
 }
 
 /**
@@ -63,7 +51,7 @@ export function timedIn(library: Exercise[]): IsTimed {
  * of lifting.
  */
 export function setVolume(sets: SetEntry[], isTimed?: IsTimed): number {
-  return sum(sets.map((s) => (isTimed?.(s.exerciseId) ? 0 : s.weight * s.reps)));
+  return sum(sets.map((s) => (isTimed?.(s) ? 0 : s.weight * s.reps)));
 }
 
 /**
@@ -78,7 +66,10 @@ export function dataBounds(days: DayMap, foodDays: FoodDayMap): Range | null {
     ...Object.entries(foodDays)
       .filter(([, d]) => d.entries.length > 0 || d.bw !== null || d.water > 0 || d.cans > 0)
       .map(([k]) => k),
-  ].sort();
+  ]
+    // One mistyped year would otherwise stretch every chart back to it.
+    .filter(isPlausibleDate)
+    .sort();
 
   if (keys.length === 0) return null;
   return { from: keys[0], to: keys[keys.length - 1] };
@@ -93,8 +84,24 @@ export interface E1rmPoint {
   /** The set that produced it. */
   weight: number;
   reps: number;
-  /** This day beat every day before it in the series. */
+  /** This day beat every day before it, including the days before the range. */
   pr: boolean;
+}
+
+/** The set with the highest estimate, or null when none of them can support one. */
+function bestSet(day: DayLog | undefined, exerciseId: string, isTimed?: IsTimed): { set: SetEntry; e1rm: number } | null {
+  let best: { set: SetEntry; e1rm: number } | null = null;
+  for (const set of day?.sets ?? []) {
+    if (set.exerciseId !== exerciseId || !countsForMax(set, isTimed)) continue;
+    const e1rm = estimate1RM(set.weight, set.reps);
+    if (best === null || e1rm > best.e1rm) best = { set, e1rm };
+  }
+  return best;
+}
+
+/** Bodyweight work logged at zero would estimate a 0 kg max, and a hold's seconds are not reps. */
+function countsForMax(set: SetEntry, isTimed?: IsTimed): boolean {
+  return set.weight > 0 && set.reps > 0 && !isTimed?.(set);
 }
 
 /**
@@ -102,33 +109,50 @@ export interface E1rmPoint {
  * than the heaviest weight — a hard triple can out-rank a lighter single, and
  * that is the point of the estimate.
  *
- * Timed holds carry no meaningful 1RM and are the caller's job to exclude.
+ * A PR is a PR against everything logged before it. Judging it within the
+ * range would call the first session on screen a record every time.
  */
-export function e1rmSeries(days: DayMap, exerciseId: string, range: Range): E1rmPoint[] {
+export function e1rmSeries(days: DayMap, exerciseId: string, range: Range, isTimed?: IsTimed): E1rmPoint[] {
   const out: E1rmPoint[] = [];
   let best = 0;
+  for (const key of Object.keys(days)) {
+    if (key >= range.from || !isPlausibleDate(key)) continue;
+    best = Math.max(best, bestSet(days[key], exerciseId, isTimed)?.e1rm ?? 0);
+  }
 
   for (const key of eachDay(range.from, range.to)) {
-    const sets = days[key]?.sets.filter((s) => s.exerciseId === exerciseId && s.reps > 0) ?? [];
-    if (sets.length === 0) continue;
-
-    let top = sets[0];
-    let topEst = estimate1RM(top.weight, top.reps);
-    for (const s of sets.slice(1)) {
-      const est = estimate1RM(s.weight, s.reps);
-      if (est > topEst) {
-        top = s;
-        topEst = est;
-      }
-    }
-    if (topEst <= 0) continue;
-
-    const pr = topEst > best;
-    if (pr) best = topEst;
-    out.push({ key, e1rm: topEst, weight: top.weight, reps: top.reps, pr });
+    const top = bestSet(days[key], exerciseId, isTimed);
+    if (top === null) continue;
+    const pr = top.e1rm > best;
+    if (pr) best = top.e1rm;
+    out.push({ key, e1rm: top.e1rm, weight: top.set.weight, reps: top.set.reps, pr });
   }
 
   return out;
+}
+
+/**
+ * The lift a chart should open on: the one with the most sets that can be
+ * charted. Limited to `library`, so a lift the user has removed cannot win on
+ * the strength of its history.
+ */
+export function mostLoggedLift(days: DayMap, library: Exercise[], isTimed: IsTimed): string {
+  const counts = new Map(library.filter((e) => !e.timed).map((e) => [e.id, 0]));
+  for (const day of Object.values(days)) {
+    for (const set of day.sets) {
+      const count = counts.get(set.exerciseId);
+      if (count !== undefined && countsForMax(set, isTimed)) counts.set(set.exerciseId, count + 1);
+    }
+  }
+  let best = "";
+  let most = -1;
+  for (const [id, count] of counts) {
+    if (count > most) {
+      best = id;
+      most = count;
+    }
+  }
+  return best;
 }
 
 /**
@@ -157,16 +181,16 @@ export function weeklyVolume(
 }
 
 /**
- * Hard sets per muscle group per week — the metric that actually drives
- * hypertrophy programming, and the one Hevy and RP put front and centre.
+ * Sets per muscle group per week. Every logged set counts, warm-ups included:
+ * nothing in the log says how hard a set without an RPE was.
  */
 export function weeklySetsByGroup(
   days: DayMap,
-  library: Exercise[],
+  catalog: Exercise[],
   range: Range,
   groups: readonly string[],
 ): WeekBucket<Record<string, number>>[] {
-  const groupOf = new Map(library.map((e) => [e.id, e.group]));
+  const groupOf = new Map(catalog.map((e) => [e.id, e.group]));
   const blank = () => Object.fromEntries(groups.map((g) => [g, 0])) as Record<string, number>;
 
   const weeks = new Map<string, Record<string, number>>();
@@ -209,8 +233,8 @@ export interface PersonalRecord {
  * The best estimated 1RM for every lift, most recently set first.
  *
  * All-time by design: a record does not stop being a record because the chart
- * above is showing four weeks. `since` only decides which rows are flagged as
- * newly set.
+ * above is showing four weeks. The range only decides which rows are flagged as
+ * newly set, and where to stop: a session planned for next week is not a record.
  *
  * Ties keep the earlier date — matching a record is not setting one, so the
  * day it first went up is the day that belongs in the list.
@@ -218,7 +242,8 @@ export interface PersonalRecord {
 export function personalRecords(
   days: DayMap,
   library: Exercise[],
-  since: string,
+  range: Range,
+  isTimed: IsTimed = timedIn(library),
 ): PersonalRecord[] {
   // Timed holds have no meaningful one-rep max, and a lift the user has taken
   // out of their library should not resurface here.
@@ -226,9 +251,9 @@ export function personalRecords(
   const best = new Map<string, PersonalRecord>();
 
   for (const key of Object.keys(days).sort()) {
+    if (key > range.to || !isPlausibleDate(key)) continue;
     for (const s of days[key].sets) {
-      // Bodyweight work logged at zero would estimate a 0 kg max.
-      if (!eligible.has(s.exerciseId) || s.weight <= 0 || s.reps <= 0) continue;
+      if (!eligible.has(s.exerciseId) || !countsForMax(s, isTimed)) continue;
 
       const est = estimate1RM(s.weight, s.reps);
       const current = best.get(s.exerciseId);
@@ -243,7 +268,7 @@ export function personalRecords(
           topWeight: s.weight,
           topWeightReps: s.reps,
           topWeightKey: key,
-          recent: key >= since,
+          recent: key >= range.from,
         });
         continue;
       }
@@ -253,7 +278,7 @@ export function personalRecords(
         current.weight = s.weight;
         current.reps = s.reps;
         current.key = key;
-        current.recent = key >= since;
+        current.recent = key >= range.from;
       }
       if (s.weight > current.topWeight) {
         current.topWeight = s.weight;
@@ -372,6 +397,20 @@ export function trainingKpis(days: DayMap, range: Range, isTimed?: IsTimed): Tra
   };
 }
 
+/** The earliest day with any food data, or null. */
+export function earliestFoodDay(foodDays: FoodDayMap): string | null {
+  return dataBounds({}, foodDays)?.from ?? null;
+}
+
+/** The latest weigh-in on or before a day. One pass, no sorting: this reruns on every water tap. */
+export function latestBodyweight(foodDays: FoodDayMap, through: string): number | null {
+  let latest = "";
+  for (const key in foodDays) {
+    if (key > latest && key <= through && foodDays[key].bw !== null) latest = key;
+  }
+  return latest === "" ? null : foodDays[latest].bw;
+}
+
 // --- nutrition ---------------------------------------------------------------
 
 /**
@@ -392,7 +431,7 @@ export type MacroKey = "protein" | "carbs" | "fat" | "fiber";
 export function macroSeries(foodDays: FoodDayMap, range: Range, macro: MacroKey): Datum[] {
   return eachDay(range.from, range.to).map((key) => {
     const day = foodDays[key];
-    return { key, value: ateSomething(day) ? totalsFor(day.entries)[macro] : null };
+    return { key, value: ateSomething(day) ? dayTotals(day)[macro] : null };
   });
 }
 
@@ -429,21 +468,27 @@ export function proteinPerKgSeries(foodDays: FoodDayMap, range: Range): Datum[] 
     const day = foodDays[key];
     if (day?.bw != null) carried = day.bw;
     if (!ateSomething(day) || carried === null || carried <= 0) return { key, value: null };
-    return { key, value: totalsFor(day.entries).protein / carried };
+    return { key, value: dayTotals(day).protein / carried };
   });
 }
 
 export interface MacroShare {
   key: string;
+  /** Shares of protein + fat + carbs, 0..1. */
   protein: number;
   fat: number;
   carbs: number;
+  /** Grams, not a share. */
   fiber: number;
 }
 
 /**
- * Each logged day's macros as a share of that day's macro grams. Ordered
- * protein → fat → carbs → fiber, the order the stacked bar draws in.
+ * Each logged day's protein, fat and carbs as a share of their total.
+ *
+ * Fiber stays out of the split and comes back in grams. Some labels count it
+ * inside carbs (the US, and the built-in foods here) and some beside them (the
+ * EU), and the log does not say which, so adding it on top would count it twice
+ * for half the pantry.
  */
 export function macroShareSeries(foodDays: FoodDayMap, range: Range): MacroShare[] {
   const out: MacroShare[] = [];
@@ -452,17 +497,11 @@ export function macroShareSeries(foodDays: FoodDayMap, range: Range): MacroShare
     const day = foodDays[key];
     if (!ateSomething(day)) continue;
 
-    const t = totalsFor(day.entries);
-    const total = t.protein + t.fat + t.carbs + t.fiber;
+    const t = dayTotals(day);
+    const total = t.protein + t.fat + t.carbs;
     if (total <= 0) continue;
 
-    out.push({
-      key,
-      protein: t.protein / total,
-      fat: t.fat / total,
-      carbs: t.carbs / total,
-      fiber: t.fiber / total,
-    });
+    out.push({ key, protein: t.protein / total, fat: t.fat / total, carbs: t.carbs / total, fiber: t.fiber });
   }
 
   return out;
@@ -488,7 +527,7 @@ export function macroAverages(
     .filter(ateSomething);
 
   return MACRO_KEYS.map((macro) => {
-    const values = logged.map((d) => totalsFor(d.entries)[macro]);
+    const values = logged.map((d) => dayTotals(d)[macro]);
     return {
       macro,
       average: values.length === 0 ? 0 : sum(values) / values.length,
@@ -545,7 +584,7 @@ export function nutritionKpis(
     daysLogged: logged.length,
     daysInRange: keys.length,
     avgKcal: mean(logged.map(dayKcal)),
-    avgProtein: mean(logged.map((d) => totalsFor(d.entries).protein)),
+    avgProtein: mean(logged.map((d) => dayTotals(d).protein)),
     avgWater: mean(waters),
     latestBw: weighIns.length > 0 ? weighIns[weighIns.length - 1] : null,
     bwChange: change,

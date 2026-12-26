@@ -1,13 +1,16 @@
 import { useMemo, useState } from "react";
-import { ScanLine } from "lucide-react";
+import { RotateCcw, ScanLine } from "lucide-react";
 import { FOOD_CATEGORIES, buildFood, categoryOf } from "../../lib/food";
 import { decimalInput } from "../../lib/format";
 import type { Food, FoodCategory, FoodType } from "../../lib/food";
 
 interface Props {
   pantry: Food[];
+  /** Built-in foods the user has taken out. */
+  hidden: Food[];
   onAdd: (food: Food) => void;
-  onRemove: (id: string) => void;
+  onRemove: (food: Food) => void;
+  onRestore: (id: string) => void;
   onOpenScan: () => void;
 }
 
@@ -24,7 +27,7 @@ type Draft = Record<MacroKey, string>;
 
 const EMPTY_DRAFT: Draft = { kcal: "", protein: "", carbs: "", fat: "", fiber: "" };
 
-export function PantryPane({ pantry, onAdd, onRemove, onOpenScan }: Props) {
+export function PantryPane({ pantry, hidden, onAdd, onRemove, onRestore, onOpenScan }: Props) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
@@ -188,7 +191,7 @@ export function PantryPane({ pantry, onAdd, onRemove, onOpenScan }: Props) {
             <button
               className="mc-mini danger"
               onClick={() => {
-                onRemove(selected.id);
+                onRemove(selected);
                 setSelectedId(null);
               }}
             >
@@ -228,6 +231,25 @@ export function PantryPane({ pantry, onAdd, onRemove, onOpenScan }: Props) {
           ))
         )}
       </div>
+
+      {hidden.length > 0 && (
+        <div className="card tight">
+          <div className="lbl">
+            <span className="t">Removed built-in foods</span>
+            <span className="d">Meals already logged with them are not affected.</span>
+          </div>
+          <div className="ex-grid removed-list">
+            {hidden.map((f) => (
+              <div className="ex-chip" key={f.id}>
+                <span className="nm">{f.name}</span>
+                <button className="del restore" aria-label={`Restore ${f.name}`} onClick={() => onRestore(f.id)}>
+                  <RotateCcw aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

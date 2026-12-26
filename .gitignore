@@ -8,3 +8,5 @@ dist/
 .aihive/
 
 # docs/ is the build output and IS committed — GitHub Pages serves it.
+test-results/
+playwright-report/

@@ -6,15 +6,16 @@ import {
   FOOD_CATEGORIES,
   baseUnitFor,
   categoryOf,
+  dayTotals,
+  entryFor,
   fromBaseQty,
   num,
   toBaseQty,
   toggleUnit,
-  totalsFor,
   unitLabel,
 } from "../../lib/food";
-import type { Food, FoodDay, FoodGoals, QtyUnit } from "../../lib/food";
-import { addDays, decimalInput, formatDateLong, fromKg, roundKg, toKg, uid } from "../../lib/format";
+import type { Food, FoodDay, FoodEntry, FoodGoals, QtyUnit } from "../../lib/food";
+import { addDays, decimalInput, formatDateLong, fromKg, roundKg, toKg } from "../../lib/format";
 import type { Unit } from "../../lib/types";
 
 interface Props {
@@ -25,6 +26,7 @@ interface Props {
   goals: FoodGoals;
   unit: Unit;
   onUpdateDay: (patch: (day: FoodDay) => FoodDay) => void;
+  onRemoveEntry: (entry: FoodEntry) => void;
   onOpenGoals: () => void;
   onOpenCalendar: () => void;
   onOpenScan: () => void;
@@ -45,6 +47,7 @@ export function TodayPane({
   goals,
   unit,
   onUpdateDay,
+  onRemoveEntry,
   onOpenGoals,
   onOpenCalendar,
   onOpenScan,
@@ -55,10 +58,7 @@ export function TodayPane({
   const [shake, setShake] = useState(0);
   const [lastAdded, setLastAdded] = useState<string | null>(null);
 
-  const logged = totalsFor(day.entries);
-  // Cans are tracked as a tap-count, but their calories are still calories.
-  const canKcal = day.cans * CAN_KCAL;
-  const totals = { ...logged, kcal: logged.kcal + canKcal };
+  const totals = dayTotals(day);
   const selected = pantry.find((f) => f.id === foodId) ?? null;
 
   const kcalGoal = goals.kcal ?? 0;
@@ -85,28 +85,10 @@ export function TodayPane({
       return;
     }
 
-    const id = uid();
-    onUpdateDay((d) => ({
-      ...d,
-      entries: [
-        ...d.entries,
-        {
-          id,
-          foodId: selected.id,
-          name: selected.name,
-          type: selected.type,
-          qty: toBaseQty(qtyNum, qtyUnit),
-          unit: qtyUnit,
-          kcal: selected.kcal,
-          fat: selected.fat,
-          carbs: selected.carbs,
-          fiber: selected.fiber,
-          protein: selected.protein,
-        },
-      ],
-    }));
+    const entry = entryFor(selected, toBaseQty(qtyNum, qtyUnit), qtyUnit);
+    onUpdateDay((d) => ({ ...d, entries: [...d.entries, entry] }));
 
-    setLastAdded(id);
+    setLastAdded(entry.id);
     setQty("");
     setShake(0);
   }
@@ -286,7 +268,7 @@ export function TodayPane({
               <Zap className="mc-gi" aria-hidden="true" />
               White Monster
             </span>
-            {day.cans > 0 && <span className="mc-goalnote">{canKcal} kcal</span>}
+            {day.cans > 0 && <span className="mc-goalnote">{day.cans * CAN_KCAL} kcal</span>}
           </div>
 
           <div className="mc-tval">
@@ -441,12 +423,7 @@ export function TodayPane({
                 <button
                   className="mc-entry-del"
                   aria-label={`Remove ${entry.name}`}
-                  onClick={() =>
-                    onUpdateDay((d) => ({
-                      ...d,
-                      entries: d.entries.filter((e) => e.id !== entry.id),
-                    }))
-                  }
+                  onClick={() => onRemoveEntry(entry)}
                 >
                   ×
                 </button>

@@ -1,7 +1,7 @@
 import { Gauge, RotateCcw, Timer } from "lucide-react";
 import { NumberField } from "../NumberField";
 import { Meter } from "../Meter";
-import { durationBetween, formatDuration } from "../../lib/format";
+import { formatDuration, sessionMinutes } from "../../lib/format";
 
 interface Props {
   start: string;
@@ -24,8 +24,7 @@ export function SessionCard({
   onManualChange,
   onRatingChange,
 }: Props) {
-  const auto = durationBetween(start, end);
-  const effective = manualMin ?? auto;
+  const effective = sessionMinutes({ sessionStart: start, sessionEnd: end, manualDurationMin: manualMin });
 
   return (
     <div className="card">

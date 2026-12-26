@@ -9,6 +9,7 @@ import { MACRO_COLOR, MACRO_LABEL, MACRO_STACK, VIZ } from "../charts/palette";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import {
   bodyweightSeries,
+  earliestFoodDay,
   kcalSeries,
   macroAverages,
   macroSeries,
@@ -20,13 +21,14 @@ import {
 import { alphaForHalfLife, daysBetween, ema, rollingMean } from "../../lib/chart";
 import { num } from "../../lib/food";
 import type { FoodDay, FoodGoals } from "../../lib/food";
-import { formatDateLong, formatDateShort, fromKg, toKg } from "../../lib/format";
+import { dateLabeler, formatDateLong, fromKg, toKg } from "../../lib/format";
 import type { Unit } from "../../lib/types";
 
 interface Props {
   days: Record<string, FoodDay>;
   goals: FoodGoals;
   unit: Unit;
+  today: string;
   onOpenDay: (date: string) => void;
   onOpenGoals: () => void;
 }
@@ -38,22 +40,14 @@ interface Props {
  */
 const PROTEIN_BAND_PER_KG = { from: 1.6, to: 2.2 };
 
-/** Earliest day with anything in it, so "All" starts where the log does. */
-function earliestDay(days: Record<string, FoodDay>): string | null {
-  const keys = Object.entries(days)
-    .filter(([, d]) => d.entries.length > 0 || d.bw !== null || d.water > 0 || d.cans > 0)
-    .map(([k]) => k)
-    .sort();
-  return keys[0] ?? null;
-}
-
-export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props) {
+export function TrendsPane({ days, goals, unit, today, onOpenDay, onOpenGoals }: Props) {
   const [rangeKey, setRangeKey] = useLocalStorage<RangeKey>("ironlog.trends.range", "12w");
 
   const range = useMemo(
-    () => resolveRange(isRangeKey(rangeKey) ? rangeKey : "12w", earliestDay(days)),
-    [rangeKey, days],
+    () => resolveRange(isRangeKey(rangeKey) ? rangeKey : "12w", earliestFoodDay(days), today),
+    [rangeKey, days, today],
   );
+  const short = useMemo(() => dateLabeler(range.from, range.to), [range]);
 
   const kcal = useMemo(() => kcalSeries(days, range), [days, range]);
   const kcalAvg = useMemo(() => rollingMean(kcal, 7), [kcal]);
@@ -143,21 +137,26 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
         summary={`Daily calories against a ${kcalGoal > 0 ? Math.round(kcalGoal) : "n unset"} target, with a seven-day rolling average.`}
         table={{
           head: ["Date", "Calories", "7-day average"],
-          rows: kcal.map((d, i) => [
-            formatDateShort(d.key),
-            d.value === null ? "—" : Math.round(d.value),
-            kcalAvg[i] === null ? "—" : Math.round(kcalAvg[i] as number),
-          ]),
+          onOpenDay,
+          rows: () =>
+            kcal.map((d, i) => ({
+              day: d.key,
+              cells: [
+                short(d.key),
+                d.value === null ? "—" : Math.round(d.value),
+                kcalAvg[i] === null ? "—" : Math.round(kcalAvg[i] as number),
+              ],
+            })),
         }}
         empty={hasFood ? null : "Log a day of food to start the chart."}
       >
         <BarChart
           labels={kcal.map((d) => d.key)}
-          series={[{ label: "Calories", color: VIZ[4], data: kcal.map((d) => d.value ?? 0) }]}
+          series={[{ label: "Calories", color: VIZ[4], data: kcal.map((d) => d.value) }]}
           overlay={{ label: "7-day average", color: VIZ[0], data: kcalAvg }}
           refLine={kcalGoal > 0 ? { value: kcalGoal, label: "" } : undefined}
           yFormat={(v) => String(Math.round(v))}
-          xFormat={formatDateShort}
+          xFormat={short}
           tip={(i) => {
             const d = kcal[i];
             if (!d) return null;
@@ -217,14 +216,14 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
         summary="Daily weigh-ins with a smoothed trend line."
         table={{
           head: ["Date", `Weighed (${unit})`, `Trend (${unit})`],
-          rows: bodyweight
-            .map((d, i) => ({ d, t: bwTrend[i] }))
-            .filter(({ d }) => d.value !== null)
-            .map(({ d, t }) => [
-              formatDateShort(d.key),
-              bw(d.value as number),
-              t === null ? "—" : bw(t),
-            ]),
+          onOpenDay,
+          rows: () =>
+            bodyweight.flatMap((d, i) => {
+              const t = bwTrend[i];
+              return d.value === null
+                ? []
+                : [{ day: d.key, cells: [short(d.key), bw(d.value), t === null ? "—" : bw(t)] }];
+            }),
         }}
         empty={
           hasBodyweight ? null : "Log your weight on two or more days — the Today pane has the field."
@@ -244,11 +243,12 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
             {
               label: "Trend",
               color: VIZ[1],
+              derived: true,
               data: bwTrend.map((v) => (v === null ? null : fromKg(v, unit))),
             },
           ]}
           yFormat={(v) => num(v)}
-          xFormat={formatDateShort}
+          xFormat={short}
           tip={(i) => {
             const d = bodyweight[i];
             const t = bwTrend[i];
@@ -285,7 +285,8 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
         summary="Average daily grams per macro against the configured goal."
         table={{
           head: ["Macro", "Average (g)", "Goal (g)"],
-          rows: averages.map((m) => [MACRO_LABEL[m.macro], num(m.average), m.goal ?? "—"]),
+          fixedOrder: true,
+          rows: () => averages.map((m) => ({ cells: [MACRO_LABEL[m.macro], num(m.average), m.goal ?? "—"] })),
         }}
         empty={hasFood ? null : "Log a day of food to see your averages."}
       >
@@ -335,15 +336,17 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
 
       <ChartFrame
         title="Macro composition"
-        note="Share of macro grams"
+        note="Share of protein, fat and carbs"
         legend={MACRO_STACK.map((m) => ({ label: MACRO_LABEL[m], color: MACRO_COLOR[m] }))}
-        summary="Each logged day's protein, fat, carbs and fibre as a share of that day's macro grams."
+        summary="Each logged day's protein, fat and carbs as a share of their total grams."
         table={{
-          head: ["Date", ...MACRO_STACK.map((m) => `${MACRO_LABEL[m]} %`)],
-          rows: shares.map((s) => [
-            formatDateShort(s.key),
-            ...MACRO_STACK.map((m) => `${Math.round(s[m] * 100)}%`),
-          ]),
+          head: ["Date", ...MACRO_STACK.map((m) => `${MACRO_LABEL[m]} %`), "Fiber (g)"],
+          onOpenDay,
+          rows: () =>
+            shares.map((s) => ({
+              day: s.key,
+              cells: [short(s.key), ...MACRO_STACK.map((m) => `${Math.round(s[m] * 100)}%`), num(s.fiber)],
+            })),
         }}
         empty={shares.length === 0 ? "Log a day of food to see the split." : null}
       >
@@ -356,24 +359,28 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
           }))}
           percent
           yFormat={(v) => `${Math.round(v * 100)}%`}
-          xFormat={formatDateShort}
+          xFormat={short}
           tip={(i) => {
             const s = shares[i];
             if (!s) return null;
             return {
               head: formatDateLong(s.key),
-              rows: MACRO_STACK.map((m) => ({
-                label: MACRO_LABEL[m],
-                value: `${Math.round(s[m] * 100)}%`,
-                color: MACRO_COLOR[m],
-              })),
+              rows: [
+                ...MACRO_STACK.map((m) => ({
+                  label: MACRO_LABEL[m],
+                  value: `${Math.round(s[m] * 100)}%`,
+                  color: MACRO_COLOR[m],
+                })),
+                { label: MACRO_LABEL.fiber, value: `${num(s.fiber)} g` },
+              ],
             };
           }}
           onPick={(i) => shares[i] && onOpenDay(shares[i].key)}
         />
         <p className="chart-hint">
           Share, not grams — this answers whether the balance is drifting, which the totals above
-          cannot. Fibre is counted inside carbs on the label but split out here.
+          cannot. Fiber is left out of the split and shown in grams, because some labels already count it
+          inside carbs.
         </p>
       </ChartFrame>
 
@@ -383,9 +390,11 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
         summary={`Daily protein per ${unit} of bodyweight against the ${num(band.from)}–${num(band.to)} g/${unit} range.`}
         table={{
           head: ["Date", `g per ${unit}`],
-          rows: perKg
-            .filter((d) => d.value !== null)
-            .map((d) => [formatDateShort(d.key), num((d.value as number) * perUnit)]),
+          onOpenDay,
+          rows: () =>
+            perKg.flatMap((d) =>
+              d.value === null ? [] : [{ day: d.key, cells: [short(d.key), num(d.value * perUnit)] }],
+            ),
         }}
         empty={
           hasPerKg ? null : "Needs both a bodyweight and a food log — add a weigh-in in the Today pane."
@@ -404,7 +413,7 @@ export function TrendsPane({ days, goals, unit, onOpenDay, onOpenGoals }: Props)
           band={band}
           includeZero
           yFormat={(v) => num(v)}
-          xFormat={formatDateShort}
+          xFormat={short}
           tip={(i) => {
             const d = perKg[i];
             if (!d || d.value === null) return null;

@@ -1,4 +1,5 @@
 import {
+  putFoodBack,
   GRAMS_PER_OZ,
   ML_PER_FLOZ,
   baseUnitFor,
@@ -12,18 +13,7 @@ import {
   unitLabel,
 } from "./food.ts";
 import type { Food, FoodDraft, FoodEntry } from "./food.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 const entry = (over: Partial<FoodEntry>): FoodEntry => ({
   id: "e",
@@ -160,6 +150,11 @@ check("a duplicate name is refused", buildFood(draft({ name: "WHEY ISOLATE" }), 
 check("a different name is allowed", buildFood(draft({ name: "Whey concentrate" }), existing).ok, true);
 
 // "fata" and "față" fold to one slug but are different words.
+const whey = existing[0];
+check("undoing a removal leaves a replacement alone", putFoodBack([{ ...whey, kcal: 1 }], whey), [{ ...whey, kcal: 1 }]);
+const back = putFoodBack([{ ...whey, name: whey.name + "!" }], whey);
+check("and never gives two foods one id", [back.length, new Set(back.map((f) => f.id)).size, putFoodBack([], whey)], [2, 2, [whey]]);
+
 const fata: Food[] = [{ ...existing[0], id: "cf-fata", name: "fata" }];
 const fata2 = buildFood(draft({ name: "față" }), fata) as { ok: boolean; food: Food };
 check("a name that only shares a slug is allowed, with its own id", [fata2.ok, fata2.food.id !== "cf-fata", fata2.food.id.startsWith("cf-fata-")], [true, true, true]);
@@ -170,8 +165,3 @@ check(
   (buildFood(draft({ protein: "-10" }), []) as { food: Food }).food.protein,
   0,
 );
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without
-// pulling node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} food test failure(s)`);

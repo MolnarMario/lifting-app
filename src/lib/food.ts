@@ -1,4 +1,5 @@
-import { slugify, uid } from "./format.ts";
+import { fromKg, slugify, uid } from "./format.ts";
+import type { Unit } from "./types.ts";
 
 export type FoodType = "solid" | "liquid";
 
@@ -76,15 +77,6 @@ export interface FoodGoals {
   water: number | null;
 }
 
-export interface FoodState {
-  /** Custom foods only; the built-in table is merged in at read time. */
-  foods: Food[];
-  days: Record<string, FoodDay>;
-  goal: FoodGoals;
-  /** Built-in foods the user has hidden. */
-  removedFoods: string[];
-}
-
 export const GRAMS_PER_OZ = 28.3495;
 export const ML_PER_FLOZ = 29.5735;
 
@@ -96,8 +88,10 @@ export function emptyGoals(): FoodGoals {
   return { kcal: null, protein: null, carbs: null, fat: null, fiber: null, water: null };
 }
 
-export function emptyFoodState(): FoodState {
-  return { foods: [], days: {}, goal: emptyGoals(), removedFoods: [] };
+/** A logged portion of a food, carrying the food's macros as they are now. */
+export function entryFor(food: Food, qty: number, unit: QtyUnit): FoodEntry {
+  const { name, type, kcal, fat, carbs, fiber, protein } = food;
+  return { id: uid(), foodId: food.id, name, type, qty, unit, kcal, fat, carbs, fiber, protein };
 }
 
 /** Converts a typed quantity into the canonical g/ml. */
@@ -158,7 +152,23 @@ export function totalsFor(entries: FoodEntry[]): Totals {
  * day goes through here rather than through totalsFor alone.
  */
 export function dayKcal(day: FoodDay): number {
-  return totalsFor(day.entries).kcal + day.cans * CAN_KCAL;
+  return dayTotals(day).kcal;
+}
+
+const totalsCache = new WeakMap<FoodDay, Totals>();
+
+/**
+ * Everything eaten in a day, cans included. Days are replaced rather than
+ * changed, so each one is added up once however many charts ask.
+ */
+export function dayTotals(day: FoodDay): Totals {
+  let totals = totalsCache.get(day);
+  if (totals === undefined) {
+    const eaten = totalsFor(day.entries);
+    totals = { ...eaten, kcal: eaten.kcal + day.cans * CAN_KCAL };
+    totalsCache.set(day, totals);
+  }
+  return totals;
 }
 
 /**
@@ -167,6 +177,18 @@ export function dayKcal(day: FoodDay): number {
  */
 export function ateSomething(day: FoodDay | undefined): day is FoodDay {
   return !!day && (day.entries.length > 0 || day.cans > 0);
+}
+
+/** A day's food in words: "2140 kcal, 1.5 litres of water". Empty when there is none. */
+export function summarizeDay(day: FoodDay | undefined, unit: Unit): string {
+  if (!day) return "";
+  return [
+    ateSomething(day) ? `${Math.round(dayTotals(day).kcal)} kcal` : "",
+    day.water > 0 ? `${num(day.water / 1000)} litres of water` : "",
+    day.bw !== null ? `bodyweight ${num(fromKg(day.bw, unit))} ${unit}` : "",
+  ]
+    .filter((part) => part !== "")
+    .join(", ");
 }
 
 /** The pantry's own category for a food, with anything unrecognised filed under Other. */
@@ -243,4 +265,11 @@ export function buildFood(draft: FoodDraft, pantry: Food[]): FoodDraftResult {
 export function slugFood(name: string): string {
   const slug = slugify(name);
   return "cf-" + (slug === "" ? uid() : slug);
+}
+
+/** Undoes a removal, unless the same food was added again. If only its id was taken since, it gets a new one. */
+export function putFoodBack(foods: Food[], food: Food): Food[] {
+  if (foods.some((f) => f.name.trim().toLowerCase() === food.name.trim().toLowerCase())) return foods;
+  const taken = foods.some((f) => f.id === food.id);
+  return [...foods, taken ? { ...food, id: `${food.id}-${uid().slice(0, 6)}` } : food];
 }

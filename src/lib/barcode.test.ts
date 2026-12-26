@@ -1,4 +1,4 @@
-﻿import {
+import {
   guessCategory,
   guessType,
   expandUpcE,
@@ -9,18 +9,7 @@
   productName,
   toProduct,
 } from "./barcode.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 // --- check digits ------------------------------------------------------------
 // A single misread bar would fetch a different product's macros and look
@@ -275,8 +264,3 @@ check("unknown macros stay blank", partial && macroDrafts(partial), {
   fiber: "",
 });
 check("and the drink is liquid", partial?.type, "liquid");
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without pulling
-// node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} barcode test failure(s)`);

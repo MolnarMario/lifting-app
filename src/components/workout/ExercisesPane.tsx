@@ -5,10 +5,11 @@ import type { Exercise } from "../../lib/types";
 
 interface Props {
   library: Exercise[];
-  hiddenCount: number;
+  /** Taken out of the pickers: hidden built-ins and archived custom exercises. */
+  removed: Exercise[];
   onAdd: (exercise: Omit<Exercise, "id" | "isCustom">) => void;
   onRemove: (id: string) => void;
-  onRestoreHidden: () => void;
+  onRestore: (id: string) => void;
 }
 
 const FLAGS = [
@@ -26,10 +27,10 @@ const TRACKED_FOR_1RM = new Set(["def-squat", "def-bench-press", "def-deadlift"]
 
 export function ExercisesPane({
   library,
-  hiddenCount,
+  removed,
   onAdd,
   onRemove,
-  onRestoreHidden,
+  onRestore,
 }: Props) {
   const [name, setName] = useState("");
   const [group, setGroup] = useState<string>("Other");
@@ -128,19 +129,22 @@ export function ExercisesPane({
         </div>
       </div>
 
-      {hiddenCount > 0 && (
+      {removed.length > 0 && (
         <div className="card tight">
-          <div className="switch-row">
-            <div className="lbl">
-              <span className="t">
-                {hiddenCount} hidden {hiddenCount === 1 ? "exercise" : "exercises"}
-              </span>
-              <span className="d">Built-in lifts you removed are kept, not deleted.</span>
-            </div>
-            <button className="btn btn-ghost" onClick={onRestoreHidden}>
-              <RotateCcw aria-hidden="true" />
-              Restore
-            </button>
+          <div className="lbl">
+            <span className="t">Removed exercises</span>
+            <span className="d">Not offered when logging. Their history is kept and still counts.</span>
+          </div>
+          <div className="ex-grid removed-list">
+            {removed.map((ex) => (
+              <div className="ex-chip" key={ex.id}>
+                <span className="nm">{ex.name}</span>
+                {ex.isCustom && <span className="custom-tag">custom</span>}
+                <button className="del restore" aria-label={`Restore ${ex.name}`} onClick={() => onRestore(ex.id)}>
+                  <RotateCcw aria-hidden="true" />
+                </button>
+              </div>
+            ))}
           </div>
         </div>
       )}

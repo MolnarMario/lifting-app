@@ -1866,3 +1866,68 @@ button.mc-datefield{font:inherit;color:inherit;}
 .scan-raw[open] summary{border-bottom:1px solid var(--border);}
 .scan-raw pre{margin:0;padding:11px 12px;max-height:190px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.5;color:var(--text-2);}
 .scan-raw .modal-note{margin:0 12px 12px;}
+
+/* ---------- dialogs ---------- */
+/* The class passed to Modal draws the backdrop; this only takes off the
+   browser's own dialog box. */
+dialog.modal{width:100%;max-width:none;height:100vh;height:100dvh;max-height:none;margin:0;border:0;color:inherit;}
+dialog.modal::backdrop{background:none;}
+
+/* ---------- banners ---------- */
+.warn-text{flex:1;min-width:0;}
+.warn-text ul{margin:8px 0 0;padding-left:18px;max-height:180px;overflow:auto;}
+.warn-text details{margin-top:8px;}
+.warn-text summary{cursor:pointer;}
+.warn-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;}
+.warn-actions .btn{padding:8px 14px;font-size:12px;}
+.warn-banner.info{border-color:var(--border-strong);background:var(--surface-2);}
+.warn-banner.info svg{color:var(--muted);}
+
+/* ---------- backup and reset ---------- */
+.reset{margin-top:18px;border-top:1px solid var(--border);padding-top:14px;}
+.reset summary{cursor:pointer;font-size:13px;color:var(--text-2);}
+.reset-list{display:flex;flex-wrap:wrap;gap:9px;margin:12px 0;}
+.btn-danger.armed{background:var(--danger);border-color:var(--danger);color:#1a0508;}
+.file-btn{position:relative;cursor:pointer;}
+.file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer;font-size:0;}
+.file-btn:focus-within{outline:2px solid var(--accent);outline-offset:2px;}
+.restore-file{margin-top:12px;border-top:1px solid var(--border);padding-top:12px;}
+
+/* ---------- undo ---------- */
+/* High enough to clear the food tab's add bar, which sticks to the same edge. */
+.undo-slot{position:fixed;left:12px;right:12px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:150;display:flex;justify-content:center;pointer-events:none;}
+.undo-bar{pointer-events:auto;display:flex;align-items:center;gap:10px;max-width:100%;padding:8px 8px 8px 16px;border-radius:14px;
+  background:var(--surface-3);border:1px solid var(--border-strong);box-shadow:0 18px 44px -16px rgba(0,0,0,.85);font-size:13px;animation:rise .2s ease both;}
+.undo-bar>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.undo-bar .btn{padding:8px 13px;font-size:12px;}
+
+/* ---------- removed exercises and foods ---------- */
+.removed-list{margin-top:12px;}
+.removed-list .ex-chip{cursor:default;}
+.removed-list .nm{color:var(--muted);}
+.ex-chip .del.restore{opacity:1;}
+.del.restore:hover{background:var(--accent-soft);color:var(--accent);}
+.card.tight>.lbl{display:flex;flex-direction:column;gap:2px;}
+.card.tight>.lbl .t{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.13em;font-size:13px;color:var(--text-2);}
+.card.tight>.lbl .d{font-size:12px;color:var(--muted-2);}
+
+/* ---------- chart numbers ---------- */
+.chart-data{margin-top:12px;font-size:12.5px;color:var(--muted);}
+.chart-data summary{cursor:pointer;width:fit-content;}
+.chart-data summary:hover{color:var(--text-2);}
+.chart-data .log-table-wrap{margin-top:10px;}
+.chart-pages{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:10px;}
+.mc-mini:disabled{opacity:.4;cursor:not-allowed;}
+
+/* ---------- a day's food in the calendar dialog ---------- */
+.day-food{margin-top:14px;border-top:1px solid var(--border);padding-top:12px;}
+.day-food ul{list-style:none;margin:8px 0 10px;padding:0;display:flex;flex-direction:column;gap:5px;font-size:13px;}
+.day-food li{display:flex;justify-content:space-between;gap:12px;color:var(--text-2);}
+.day-food li span:last-child{color:var(--muted);white-space:nowrap;}
+
+/* ---------- scanner additions ---------- */
+.scan-modal .switch-row{margin-top:16px;}
+.scan-manual{display:block;margin:18px auto 10px;font-size:13px;}
+.scan-serving{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:14px;padding:12px;border:1px solid rgba(255,176,32,.3);background:rgba(255,176,32,.07);border-radius:12px;}
+.scan-serving .scan-log-label{flex:0 0 auto;}
+.scan-serving .mc-numwrap{width:110px;}
