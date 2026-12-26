@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Check, Search, X } from "lucide-react";
-import { useEscape } from "../../hooks/useEscape";
+import { Modal } from "../Modal";
 import { EXERCISE_GROUPS } from "../../data/exercises";
 import type { Exercise } from "../../lib/types";
 
@@ -13,7 +13,6 @@ interface Props {
 
 export function ExercisePicker({ library, selectedId, onPick, onClose }: Props) {
   const [query, setQuery] = useState("");
-  useEscape(onClose);
 
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -31,18 +30,13 @@ export function ExercisePicker({ library, selectedId, onPick, onClose }: Props) 
   }, [library, query]);
 
   return (
-    <div
-      className="ex-picker-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="ex-picker" role="dialog" aria-modal="true" aria-label="Choose an exercise">
+    <Modal label="Choose an exercise" className="ex-picker-backdrop" onClose={onClose}>
+      <div className="ex-picker">
         <div className="ex-picker-head">
           <div className="search">
             <Search aria-hidden="true" />
             <input
-              autoFocus
+              data-autofocus
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search exercises"
@@ -75,6 +69,6 @@ export function ExercisePicker({ library, selectedId, onPick, onClose }: Props) 
           ))}
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

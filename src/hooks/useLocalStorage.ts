@@ -1,65 +1,31 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 /**
- * localStorage may be unavailable (Safari private mode) or full. We detect that
- * once up front and keep a process-memory mirror so the session still works —
- * but we record the failure rather than swallowing it, so the UI can warn that
- * nothing is being persisted.
+ * Small preferences: the unit, which range a chart shows. The log itself lives
+ * in the record store (src/lib/records.ts).
+ *
+ * Reading and writing fail separately. A full disk refuses writes while
+ * everything on it is still readable, so a failed write only means the choice
+ * lasts for this visit; `memory` holds it until then.
  */
 const memory = new Map<string, string>();
 
-let storageWorks = true;
-try {
-  const probe = "__ironlog_probe__";
-  window.localStorage.setItem(probe, "1");
-  window.localStorage.removeItem(probe);
-} catch {
-  storageWorks = false;
-}
-
-let broken = !storageWorks;
-const brokenListeners = new Set<() => void>();
-
-function markBroken() {
-  if (broken) return;
-  broken = true;
-  brokenListeners.forEach((fn) => fn());
-}
-
-function subscribeBroken(fn: () => void): () => void {
-  brokenListeners.add(fn);
-  return () => {
-    brokenListeners.delete(fn);
-  };
-}
-
-/**
- * True when writes are not reaching disk — data lives in memory only and will
- * be lost on reload.
- */
-export function usePersistenceBroken(): boolean {
-  return useSyncExternalStore(
-    subscribeBroken,
-    () => broken,
-    () => false,
-  );
-}
-
 function read(key: string): string | null {
+  const unsaved = memory.get(key);
+  if (unsaved !== undefined) return unsaved;
   try {
-    return storageWorks ? window.localStorage.getItem(key) : (memory.get(key) ?? null);
+    return window.localStorage.getItem(key);
   } catch {
-    return memory.get(key) ?? null;
+    return null;
   }
 }
 
 function write(key: string, raw: string) {
-  memory.set(key, raw);
-  if (!storageWorks) return;
   try {
     window.localStorage.setItem(key, raw);
+    memory.delete(key);
   } catch {
-    markBroken();
+    memory.set(key, raw);
   }
 }
 
@@ -104,9 +70,7 @@ function getStore<T>(key: string, initial: T, normalize?: Normalize<T>): Store {
 }
 
 /**
- * Another tab wrote to storage. Without this, a second open tab keeps its old
- * copy and its next write puts that copy back, erasing whatever the first tab
- * logged in between. A null key means the other tab cleared everything.
+ * Another tab changed a preference. A null key means it cleared everything.
  */
 window.addEventListener("storage", (event) => {
   if (event.storageArea !== null && event.storageArea !== window.localStorage) return;
@@ -114,9 +78,8 @@ window.addEventListener("storage", (event) => {
   const targets = event.key === null ? [...stores.entries()] : [[event.key, stores.get(event.key)] as const];
   for (const [key, store] of targets) {
     if (!store) continue;
+    memory.delete(key);
     const raw = event.key === null ? read(key) : event.newValue;
-    if (raw === null) memory.delete(key);
-    else memory.set(key, raw);
     store.value = store.parse(raw);
     store.listeners.forEach((fn) => fn());
   }

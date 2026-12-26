@@ -1,15 +1,18 @@
 import {
   alphaForHalfLife,
   barPath,
+  combine,
   daysBetween,
   eachDay,
   eachWeek,
   ema,
+  groupPoints,
   labelIndices,
   linePath,
   niceScale,
   rollingMean,
   scale,
+  weekSpans,
   weekStart,
 } from "./chart.ts";
 import {
@@ -19,6 +22,7 @@ import {
   kcalSeries,
   macroAverages,
   macroShareSeries,
+  mostLoggedLift,
   nutritionKpis,
   personalRecords,
   proteinPerKgSeries,
@@ -34,18 +38,7 @@ import { emptyDay } from "./types.ts";
 import type { SetEntry } from "./types.ts";
 import { emptyFoodDay, emptyGoals } from "./food.ts";
 import type { FoodEntry } from "./food.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+import { check } from "./testing.ts";
 
 const r2 = (n: number) => Number(n.toFixed(2));
 
@@ -197,7 +190,11 @@ check("trainingKpis ignores an empty range", trainingKpis({}, RANGE).sessions, 0
 const ghostIsTimed = timedIn([{ id: "ghost", name: "Hold", group: "Other", timed: true }]);
 check("setVolume skips timed holds", setVolume([set({ exerciseId: "ghost", weight: 40, reps: 60 })], ghostIsTimed), 0);
 check("weeklyVolume skips timed holds", weeklyVolume(DAYS, RANGE, undefined, ghostIsTimed)[0].value, 100 * 5 + 110 + 105 * 5);
-check("a hidden built-in hold still counts as timed", timedIn([])("def-plank"), true);
+check("a hidden built-in hold still counts as timed", timedIn([])(set({ exerciseId: "def-plank" })), true);
+check("what the set recorded beats the exercise", [
+  timedIn([])(set({ exerciseId: "deleted", measure: "seconds" })),
+  timedIn([])(set({ exerciseId: "def-plank", measure: "reps" })),
+], [true, false]);
 check("trainingKpis volume skips timed holds", trainingKpis(DAYS, RANGE, ghostIsTimed).volume, 100 * 5 + 110 + 105 * 5 + 500);
 
 // The range starts on a Wednesday; Monday's session belongs to no part of it.
@@ -231,7 +228,7 @@ const PR_LIB = [
   { id: "plank", name: "Plank", group: "Abs / Core", timed: true },
 ];
 
-const prs = personalRecords(PR_DAYS, PR_LIB, "2026-01-13");
+const prs = personalRecords(PR_DAYS, PR_LIB, { from: "2026-01-13", to: "2026-01-20" });
 
 check("PRs are listed most recent first", prs.map((p) => p.exerciseId), ["bench", "squat"]);
 // 185x3 estimates 203.5, beating the 200 kg single.
@@ -240,7 +237,31 @@ check("PR keeps the heaviest single alongside it", [prs[1].topWeight, prs[1].top
 check("matching a record does not move its date", prs[1].key, "2026-01-07");
 check("only records set inside the range are flagged new", prs.map((p) => p.recent), [true, false]);
 check("timed and bodyweight lifts are left out", prs.some((p) => p.exerciseId === "plank" || p.exerciseId === "pullup"), false);
-check("no records without training", personalRecords({}, PR_LIB, "2026-01-01"), []);
+check("no records without training", personalRecords({}, PR_LIB, { from: "2026-01-01", to: "2026-01-20" }), []);
+
+// One definition of a record, whatever the chart is showing.
+const YEAR: DayMap = {
+  "2026-01-10": day([set({ weight: 200, reps: 1 })]),
+  "2026-04-10": day([set({ weight: 100, reps: 1 })]),
+  "2026-04-20": day([set({ weight: 210, reps: 1 })]),
+  "2026-06-01": day([set({ weight: 300, reps: 1 })]),
+};
+const APRIL = { from: "2026-04-01", to: "2026-04-30" };
+check("a best from before the range still counts", e1rmSeries(YEAR, "squat", APRIL).map((p) => [p.e1rm, p.pr]), [[100, false], [210, true]]);
+check("a planned session is not a record yet", personalRecords(YEAR, PR_LIB, APRIL).map((p) => [p.e1rm, p.key]), [[210, "2026-04-20"]]);
+
+const plenty = day([1, 2, 3].map((n) => set({ id: `m${n}`, exerciseId: "bench" })).concat(set({ id: "m4" }), set({ id: "m5", weight: 0 })));
+check("the default lift is the most logged", mostLoggedLift({ "2026-01-05": plenty }, PR_LIB, timedIn(PR_LIB)), "bench");
+check("a removed lift cannot win", mostLoggedLift({ "2026-01-05": plenty }, PR_LIB.filter((e) => e.id !== "bench"), timedIn(PR_LIB)), "squat");
+check("a mistyped year does not stretch the range", dataBounds({ "0026-01-05": plenty, "2026-01-05": plenty }, {}), { from: "2026-01-05", to: "2026-01-05" });
+
+// Long ranges are drawn in groups.
+check("short series are drawn point by point", groupPoints(3, 10).length, 3);
+check("long ones fit the space", [groupPoints(1095, 100).length, groupPoints(1095, 100).at(-1)], [100, { start: 1089, end: 1094 }]);
+check("a group averages what was logged and skips gaps", [combine([10, null, 20], { start: 0, end: 2 }), combine([null], { start: 0, end: 0 }), combine([10, 30], { start: 0, end: 1 }, "max")], [15, null, 30]);
+
+// Daily points and weekly bars on one axis: a Wednesday-to-Tuesday fortnight.
+check("weeks sit where their days do", weekSpans(["2026-01-05", "2026-01-12", "2026-01-19"], "2026-01-07", "2026-01-20").map((s) => [Math.round(s.start * 14), Math.round(s.end * 14)]), [[0, 5], [5, 12], [12, 14]]);
 
 // --- nutrition ---------------------------------------------------------------
 
@@ -272,7 +293,7 @@ check("bodyweightSeries is null where there was no weigh-in", bodyweightSeries(F
   { key: "2026-01-07", value: 79 },
 ]);
 
-check("macroShareSeries drops unlogged days and sums to one", macroShareSeries(FOOD, FOOD_RANGE), [
+check("macroShareSeries drops unlogged days and sums to one, fiber aside", macroShareSeries(FOOD, FOOD_RANGE), [
   { key: "2026-01-05", protein: 0.2, fat: 0.2, carbs: 0.6, fiber: 0 },
   { key: "2026-01-07", protein: 1, fat: 0, carbs: 0, fiber: 0 },
 ]);
@@ -364,8 +385,3 @@ for (const [name, values] of CASES) {
     check(`plot survives ${name} at ${w}px`, bad, []);
   }
 }
-
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without
-// pulling node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} stats test failure(s)`);

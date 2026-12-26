@@ -30,10 +30,11 @@ export const MACRO_LABEL: Record<MacroKey, string> = {
 /**
  * Stack and legend order — deliberately not the P/C/F reading order used in the
  * text rows. Red beside gold is the one adjacent pair in this palette that a
- * red-green colour-blind reader cannot separate; red-blue-gold-green can be
- * told apart by everyone. Segments that touch have to be from that order.
+ * red-green colour-blind reader cannot separate; red-blue-gold can be told apart
+ * by everyone. Segments that touch have to be from that order. Fiber is not in
+ * the stack: some labels already count it inside carbs.
  */
-export const MACRO_STACK: MacroKey[] = ["protein", "fat", "carbs", "fiber"];
+export const MACRO_STACK = ["protein", "fat", "carbs"] as const satisfies readonly MacroKey[];
 
 /**
  * Group hues match the month calendar's, so a lift is the same colour wherever

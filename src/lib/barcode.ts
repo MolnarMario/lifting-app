@@ -379,7 +379,7 @@ async function zxingDetect(bitmap: ImageBitmap): Promise<string | null> {
 }
 
 /** Reads the first plausible product barcode out of an image, if there is one. */
-export async function detectBarcode(image: Blob): Promise<string | null> {
+export async function detectBarcode(image: Blob, signal?: AbortSignal): Promise<string | null> {
   let bitmap: ImageBitmap | null = null;
   try {
     bitmap = await createImageBitmap(image, { imageOrientation: "from-image" });
@@ -388,9 +388,12 @@ export async function detectBarcode(image: Blob): Promise<string | null> {
     // first wherever it exists; ZXing covers everywhere else.
     const Detector = detector();
     if (Detector !== null) {
-      const codes = await new Detector({
-        formats: ["ean_13", "ean_8", "upc_a", "upc_e"],
-      }).detect(bitmap);
+      // It can exist and still fail: some systems ship the interface without the
+      // service behind it, or without these formats. That is no reason to skip
+      // ZXing.
+      const codes = await Promise.resolve()
+        .then(() => new Detector({ formats: ["ean_13", "ean_8", "upc_a", "upc_e"] }).detect(bitmap!))
+        .catch((): DetectedBarcode[] => []);
 
       // A misread check digit means someone else's macros, so only a valid code
       // is worth acting on.
@@ -400,6 +403,7 @@ export async function detectBarcode(image: Blob): Promise<string | null> {
       }
     }
 
+    if (signal?.aborted) return null;
     return await zxingDetect(bitmap);
   } catch {
     // An unsupported format or a decode failure is just a miss.
@@ -410,12 +414,17 @@ export async function detectBarcode(image: Blob): Promise<string | null> {
 }
 
 /** Looks a barcode up. Returns null for anything short of a usable answer. */
-export async function lookupBarcode(code: string): Promise<BarcodeProduct | null> {
-  if (!isValidBarcode(code)) return null;
+export async function lookupBarcode(code: string, signal?: AbortSignal): Promise<BarcodeProduct | null> {
+  if (!isValidBarcode(code) || signal?.aborted) return null;
 
+  // AbortSignal.any would do this, but is newer than the browsers in use.
+  const request = new AbortController();
+  const stop = () => request.abort();
+  const timer = setTimeout(stop, TIMEOUT_MS);
+  signal?.addEventListener("abort", stop);
   try {
     const response = await fetch(`${API}/${encodeURIComponent(code)}.json?fields=${FIELDS}`, {
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: request.signal,
       headers: { Accept: "application/json" },
     });
     if (!response.ok) return null;
@@ -423,13 +432,16 @@ export async function lookupBarcode(code: string): Promise<BarcodeProduct | null
   } catch {
     // Offline, blocked, timed out, or malformed — the label is still readable.
     return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
 }
 
 /** Barcode first, since it is exact; null means the caller should read the label. */
-export async function scanBarcode(image: Blob): Promise<BarcodeProduct | null> {
-  const code = await detectBarcode(image);
-  return code === null ? null : lookupBarcode(code);
+export async function scanBarcode(image: Blob, signal?: AbortSignal): Promise<BarcodeProduct | null> {
+  const code = await detectBarcode(image, signal);
+  return code === null ? null : lookupBarcode(code, signal);
 }
 
 /** Fills any macro the database was missing, so the review form is never blank. */

@@ -1,4 +1,5 @@
-import type { Unit } from "./types";
+import { decimalInput } from "./format.ts";
+import type { Unit } from "./types.ts";
 
 /**
  * Everything in this module works in the *displayed* unit, not the canonical
@@ -207,9 +208,12 @@ export interface LoadResult {
 }
 
 /**
- * Greedy fill, heaviest plate first. Plates load in pairs, so we solve for one
- * sleeve and double. Greedy is optimal here because every real plate set is
- * canonical (each denomination divides the next one up).
+ * Heaviest plate first, the way a bar is loaded in the gym. Plates load in
+ * pairs, so we solve for one sleeve and double.
+ *
+ * That gets as close to the target as these plate sets can, but not always with
+ * the fewest plates: 60 lb a side comes out as 45 + 10 + 5 where 35 + 25 would
+ * do. Starting from the big plates is the point, so that is left as it is.
  */
 export function solveLoad(
   requested: number | null,
@@ -257,35 +261,60 @@ export function solveLoad(
   };
 }
 
+export interface LoadPlan {
+  /** What to load: the nearest weight the plates can make, or null with no request. */
+  value: number | null;
+  belowMin: boolean;
+  aboveMax: boolean;
+  /** The request falls between two loadable weights. */
+  rounded: boolean;
+}
+
 /**
- * Nudges a request onto a weight the plates can actually make. Skipped in kg
- * record mode, where micro plates make finer numbers reachable.
+ * Turns a request into a weight worth solving for, and says how the two
+ * differ. The request itself is never changed: the user has to be able to see
+ * both what they asked for and what is on the bar.
+ *
+ * With micro plates on, finer weights are reachable, so only the ceiling applies.
  */
-export function snapRequest(
+export function planLoad(
   requested: number | null,
   unit: Unit,
   barWeight: number,
   collarsWeight: number,
   recordMode: boolean,
   maxWeight: number,
-): { value: number | null; snapped: boolean } {
-  if (requested === null || !Number.isFinite(requested) || requested <= 0) {
-    return { value: requested, snapped: false };
-  }
+): LoadPlan {
+  const plan = { value: requested, belowMin: false, aboveMax: false, rounded: false };
+  if (requested === null || !Number.isFinite(requested) || requested <= 0) return { ...plan, value: null };
 
   const min = barWeight + collarsWeight;
-  const step = unit === "lb" ? 5 : 2.5;
+  // Lighter than the empty bar: there is no nearest weight to offer.
+  if (milli(requested) < milli(min)) return { ...plan, belowMin: true };
 
-  if (unit === "lb" || !recordMode) {
-    const snapped = clamp(min + Math.round((requested - min) / step) * step, min, maxWeight);
-    if (Math.abs(snapped - requested) > 0.01) return { value: snapped, snapped: true };
-  }
+  const fine = recordMode && unit === "kg";
+  const step = fine ? 0.5 : unit === "lb" ? 5 : 2.5;
+  const steps = (requested - min) / step;
+  // Without the ceiling a typed 99999 would ask for thousands of plates.
+  const most = Math.floor((maxWeight - min) / step + 1e-9);
+  const value = round2(min + Math.min(most, fine ? Math.floor(steps + 1e-9) : Math.round(steps)) * step);
+  const aboveMax = requested > maxWeight;
 
-  // Record mode skips the snap but not the ceiling: a typed 99999 would
-  // otherwise ask the bar to draw thousands of plates.
-  if (requested > maxWeight) return { value: maxWeight, snapped: true };
+  return { value, belowMin: false, aboveMax, rounded: !aboveMax && Math.abs(value - requested) > 0.001 };
+}
 
-  return { value: requested, snapped: false };
+/**
+ * Reads the target-weight box. Null means the text is not a weight, and the
+ * whole of it is refused: dropping the odd characters is how "135.0" once
+ * became 1350.
+ */
+export function readWeight(raw: string): { text: string; value: number | null } | null {
+  const text = decimalInput(raw.trim());
+  // Plates stop at two decimals, and "1,135" is a thousands separator rather
+  // than a little over one.
+  if (text === null || /\.\d{3,}$/.test(text)) return null;
+  const value = Number(text);
+  return { text, value: text === "" || text === "." || value <= 0 ? null : value };
 }
 
 export function plateModifierClass(p: PlateSpec): string {

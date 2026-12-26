@@ -1,19 +1,11 @@
-import { useLocalStorage } from "./useLocalStorage";
+import { useRecords } from "./useRecords";
+import { appStore } from "../lib/appStore";
+import type { Maxes } from "../lib/types";
 
-export interface Maxes {
-  squat: number | null;
-  bench: number | null;
-  deadlift: number | null;
-}
-
-const EMPTY_MAXES: Maxes = { squat: null, bench: null, deadlift: null };
-
-function normalizeMaxes(raw: unknown): Maxes {
-  const m = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
-  const kg = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
-  return { squat: kg(m.squat), bench: kg(m.bench), deadlift: kg(m.deadlift) };
+function setMaxes(patch: Partial<Maxes>) {
+  appStore().update<Maxes>("doc/maxes", (maxes) => ({ ...maxes, ...patch }));
 }
 
 export function useMaxes() {
-  return useLocalStorage<Maxes>("ironlog.maxes", EMPTY_MAXES, normalizeMaxes);
+  return [useRecords("doc").maxes, setMaxes] as const;
 }

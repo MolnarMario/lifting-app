@@ -7,19 +7,8 @@ import {
   displayToSource,
   fitForOcr,
   grayscaleStretch,
-} from "./ocr.ts";
-
-let fails = 0;
-
-function check(name: string, got: unknown, want: unknown) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (!ok) {
-    fails++;
-    console.log(`FAIL ${name}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`);
-  } else {
-    console.log(`ok   ${name}  -> ${JSON.stringify(got)}`);
-  }
-}
+} from "./imaging.ts";
+import { check } from "./testing.ts";
 
 /** Builds RGBA pixels from a list of grey levels; luma of a grey pixel is exact. */
 function greys(levels: number[]): Uint8ClampedArray {
@@ -405,7 +394,21 @@ check("a zero-size frame is ignored", (() => {
   return empty.length;
 })(), 0);
 
-console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURES`);
-// Throwing (rather than setting process.exitCode) fails the run without pulling
-// node's type definitions into a DOM-only tsconfig.
-if (fails > 0) throw new Error(`${fails} ocr test failure(s)`);
+// The running sums have to agree with adding up each window from scratch.
+{
+  const [w, h] = [37, 23];
+  let seed = 7;
+  const noise = greys(Array.from({ length: w * h }, () => (seed = (seed * 1103515245 + 12345) % 2147483648) % 256));
+  const grey = Array.from({ length: w * h }, (_, p) => noise[p * 4]);
+  const got = noise.slice();
+  adaptiveThreshold(got, w, h, 9);
+
+  const want = grey.map((level, p) => {
+    const [px, py] = [p % w, Math.floor(p / w)];
+    const near = grey.filter((_, q) => Math.abs((q % w) - px) <= 4 && Math.abs(Math.floor(q / w) - py) <= 4);
+    const mean = near.reduce((sum, v) => sum + v, 0) / near.length;
+    const deviation = Math.sqrt(near.reduce((sum, v) => sum + v * v, 0) / near.length - mean * mean);
+    return deviation >= 10 && level <= mean * (1 + 0.2 * (deviation / 128 - 1)) ? 0 : 255;
+  });
+  check("the sliding window matches the direct sum", want.filter((v, p) => v !== got[p * 4]).length, 0);
+}

@@ -222,3 +222,55 @@ export function labelIndices(count: number, target = 6): Set<number> {
   for (let i = 0; i < target; i++) out.add(Math.round(i * step));
   return out;
 }
+
+// --- fitting long ranges ------------------------------------------------------
+
+/** A run of neighbouring data points drawn as one mark. `end` is inclusive. */
+export interface Group {
+  start: number;
+  end: number;
+}
+
+/**
+ * Splits `count` points into at most `max` equal runs. Past one mark every few
+ * pixels a chart costs thousands of elements to say nothing more, so long
+ * ranges are drawn in groups and short ones exactly as they are.
+ */
+export function groupPoints(count: number, max: number): Group[] {
+  const size = Math.max(1, Math.ceil(count / Math.max(1, Math.floor(max))));
+  const out: Group[] = [];
+  for (let start = 0; start < count; start += size) out.push({ start, end: Math.min(count, start + size) - 1 });
+  return out;
+}
+
+export type Combine = "mean" | "max";
+
+/** One value for a group, ignoring gaps. Null when the whole group is a gap. */
+export function combine(data: (number | null)[], { start, end }: Group, how: Combine = "mean"): number | null {
+  let total = 0;
+  let count = 0;
+  let max = -Infinity;
+  for (let i = start; i <= end; i++) {
+    const v = data[i];
+    if (v === null || v === undefined) continue;
+    total += v;
+    count++;
+    if (v > max) max = v;
+  }
+  if (count === 0) return null;
+  return how === "max" ? max : total / count;
+}
+
+/** Where each day sits across a shared date axis: the middle of its slot, 0..1. */
+export function dayPositions(count: number): number[] {
+  return Array.from({ length: count }, (_, i) => (i + 0.5) / count);
+}
+
+/** Where each week sits on the same axis. A week the range cuts into is drawn only as wide as the part inside. */
+export function weekSpans(weeks: string[], from: string, to: string): { start: number; end: number }[] {
+  const total = daysBetween(from, to) + 1;
+  return weeks.map((week) => {
+    const first = daysBetween(from, week);
+    return { start: Math.max(0, first) / total, end: Math.min(total, first + 7) / total };
+  });
+}
