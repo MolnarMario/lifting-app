@@ -172,7 +172,8 @@ function shelf() {
       open.delete(tab);
       for (const w of waiting.splice(0)) if (w.tab === tab) w.take();
     },
-    join(): Stash {
+    /** Without locks no tab can tell whether another is still open, and takes everything. */
+    join(locks = true): Stash {
       const tab = `t${++count}`;
       const taken: string[] = [];
       open.add(tab);
@@ -184,7 +185,7 @@ function shelf() {
               taken.push(other);
               return structuredClone(kept.get(other) ?? []);
             };
-            if (open.has(other)) waiting.push({ tab: other, take: () => late(take()) });
+            if (locks && open.has(other)) waiting.push({ tab: other, take: () => late(take()) });
             else take();
           }
           return taken.flatMap((other) => structuredClone(kept.get(other)!));
@@ -322,6 +323,14 @@ function shelf() {
     { id: "workout/2026-09-02", value: { sets: [set("z", { exerciseId: "cx-sled-k2m4p6" })] } },
   ]);
   check("an exercise both devices have keeps one history", [store.view("doc").exercises.length, workout(store, "2026-09-02").sets[0].exerciseId], [3, "cx-sled"]);
+
+  // Same name, but there it is held for time. Older sets do not say so themselves.
+  await store.mergeIn([
+    { id: "doc/exercises", value: [{ ...named("cx-hold", "sled"), timed: true }] },
+    { id: "workout/2026-09-03", value: { sets: [set("h", { exerciseId: "cx-hold", weight: 20, reps: 60 })] } },
+  ]);
+  const held = workout(store, "2026-09-03").sets[0];
+  check("seconds stay seconds under an exercise that counts reps", [held.exerciseId, held.measure], ["cx-sled", "seconds"]);
   check("names that shorten alike get their own ids", newExerciseId("RDL", [], {}) === newExerciseId("R.D.L.", [], {}), false);
 }
 
@@ -484,4 +493,35 @@ function shelf() {
   backend.down = false;
   const saved = two.overlay(await backend.readAll()).get(`food/${DAY}`) as FoodDay;
   check("a rescue does not repeat an edit that was saved", saved.water, 350);
+}
+
+{
+  // No locks: a second tab takes over what the first is still trying to save.
+  const backend = new MemoryBackend();
+  const between = shelf();
+  const one = await RecordStore.open(backend, { stash: between.join(false) });
+  backend.full = true;
+  drink(one);
+  await settle();
+  backend.full = false;
+  const two = await RecordStore.open(backend, { stash: between.join(false) });
+  await two.flush();
+  drink(one, 100);
+  await one.flush();
+  check("an edit another tab saved for this one is not added again", [water(one), water(await RecordStore.open(backend))], [350, 350]);
+  await one.flush();
+  drink(one, 50);
+  await one.flush();
+  check("nor is anything after it", water(one), 400);
+}
+
+{
+  const backend = new MemoryBackend();
+  const odd = { sets: [{ ...set("a"), kneeGear: { a: 1 }, straps: "yes", stance: null }] };
+  backend.records.set(`workout/${DAY}`, { id: `workout/${DAY}`, rev: "r1", value: odd });
+  backend.records.set("workout/2026-10-02", { id: "workout/2026-10-02", rev: "r2", value: { sets: [{ ...set("b"), kneeGear: "Wraps", stance: null }] } });
+  const store = await RecordStore.open(backend);
+  const [first] = workout(store, DAY).sets;
+  check("a value of the wrong kind is left out and its original kept", [first.kneeGear ?? null, first.straps ?? null, store.getStatus().damaged, store.unreadable().length], [null, null, [`workout/${DAY}`], 1]);
+  check("good gear stays", workout(store, "2026-10-02").sets[0].kneeGear, "Wraps");
 }

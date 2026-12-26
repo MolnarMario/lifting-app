@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Download, Upload, X } from "lucide-react";
 import { Modal } from "./Modal";
+import { BackupButton } from "./BackupButton";
 import { ConfirmButton } from "./ConfirmButton";
 import { appStore } from "../lib/appStore";
-import { buildBackup, download, readBackup } from "../lib/backup";
+import { readBackup } from "../lib/backup";
 import type { ReadBackup } from "../lib/backup";
 import { UncheckedError } from "../lib/records";
 import { restoreOriginals } from "../lib/migrate";
@@ -13,11 +14,6 @@ interface Props {
 }
 
 type Loaded = Extract<ReadBackup, { ok: true }>;
-
-export function downloadBackup() {
-  const store = appStore();
-  download(buildBackup(store.snapshot(), store.unreadable()));
-}
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
@@ -92,10 +88,10 @@ export function DataModal({ onClose }: Props) {
             another device.
           </p>
           <div className="reset-list">
-            <button className="btn btn-primary" onClick={downloadBackup}>
+            <BackupButton className="btn btn-primary">
               <Download aria-hidden="true" />
               Download a backup
-            </button>
+            </BackupButton>
             <label className="btn btn-ghost file-btn">
               <Upload aria-hidden="true" />
               Restore from a file

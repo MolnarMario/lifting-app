@@ -112,13 +112,17 @@ const NUMBER_TOKEN = /[<~≈]?[\dloi][\dloi.,]*/g;
 /** "per 100 g", "la 100 ml", "/100g", "(100 g)": the basis, spelled out as one. */
 const BASIS = /(?:\b(?:per|la|pe|pentru)\b|\/|\()\s*100\s*(?:g|ml)\b/g;
 
+/** The size of a serving, restated on a row: "per 30 g serving", "per portie (30 g)", "serving size 30 g". */
+const SERVING_NOISE =
+  /(?:\b(?:per|pe|la)\s+|\/\s*|\(\s*)[\dloi][\dloi.,]*\s*(?:g|ml)\s*(?:serving|portion|portie)\b|\b(?:serving|portion|portie|portia)\s*\(\s*[\dloi][\dloi.,]*\s*(?:g|ml)\s*\)|\bserving size\s*[\dloi][\dloi.,]*\s*(?:g|ml)\b/g;
+
 /**
  * Some rows restate the basis; its 100 must not be read as a value. A bare
  * "100 g" is left in, because on a bag of sugar that is the carbohydrate row's
  * real value. Energy is never declared in grams, so there it can only be noise.
  */
 function stripBasisNoise(line: string): string {
-  const stripped = line.replace(BASIS, " ");
+  const stripped = line.replace(BASIS, " ").replace(SERVING_NOISE, " ");
   return ENERGY.test(line) ? stripped.replace(/\b100\s*(?:g|ml)\b/g, " ") : stripped;
 }
 
@@ -403,12 +407,14 @@ function servingIn(text: string): { size: number | null; unit: "g" | "ml" } | nu
   // "Serving size 2/3 cup (55 g)", "per portie (30 g)", "per 30 g serving". An
   // amount that belongs to a nutrient, as in "per serving Total Fat 3 g" or
   // "Fat 3 g per serving", is not the serving's.
-  const after = (words: string) => new RegExp(`\\b${words}(?:(?!${NUTRIENT})[^\\n])*?${amount}`).exec(text);
-  // A stated size first: "4 servings per container (120 g)" may come before it.
+  const plain = `(?:(?!${NUTRIENT})[^\\n])*?`;
+  const first = (pattern: string) => new RegExp(pattern, "m").exec(text);
   const match =
-    after("serving size\\b") ??
-    after(word) ??
-    new RegExp(`(?:^(?:(?!${NUTRIENT})[^\\n])*?|\\b(?:per|pe|la) |\\()${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`, "m").exec(text);
+    // A stated size first: "4 servings per container (120 g)" may come before it.
+    first(`\\bserving size\\b${plain}${amount}`) ??
+    first(`^${plain}\\b${word}${plain}${amount}`) ??
+    first(`\\b${word}\\s*\\(\\s*${amount}`) ??
+    first(`(?:^${plain}|\\b(?:per|pe|la) |\\()${amount}\\s*(?:/|per|pe|\\()?\\s*${word}`);
   const size = match === null ? null : parseNumber(repairDigits(match[1]));
   return { size: size !== null && size > 0 ? size : null, unit: match?.[2] === "ml" ? "ml" : "g" };
 }
@@ -537,6 +543,7 @@ export function parseLabel(raw: string): LabelParse {
   if (basis === "serving") {
     if (servingSize !== null) {
       Object.assign(fields, per100(fields, servingSize));
+      if (kj !== null) kj = (kj * 100) / servingSize;
       warnings.push(
         `The label is per ${servingSize} ${serving?.unit ?? "g"} serving; the values below were rescaled to 100.`,
       );

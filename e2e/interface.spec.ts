@@ -88,3 +88,12 @@ test("a grouped bodyweight reading is converted to pounds once", async ({ page }
   // 80 kg. Converted twice it would read 389.
   await expect(chart).toContainText(/Bodyweight, average176\D/);
 });
+
+test("weekly tables start with the latest week", async ({ page }) => {
+  const days = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [dayKey(-7 * i), workout(set({ id: `s${i}`, weight: i === 0 ? 77 : 100, reps: 1 }))]));
+  await openWith(page, { "ironlog.days": days, "ironlog.progress.range": "all" });
+  await tab(page, "Progress");
+  const card = page.locator(".card", { has: page.getByText("Show the numbers") }).filter({ has: page.locator("caption, summary") }).filter({ hasText: /volume/i }).first();
+  await card.getByText("Show the numbers").click();
+  await expect(card.locator("tbody tr").first().locator("td").last()).toHaveText("77");
+});

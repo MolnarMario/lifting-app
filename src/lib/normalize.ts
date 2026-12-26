@@ -39,7 +39,7 @@ const INTENSITY: IntensityType[] = ["rpe", "pct", "none"];
  */
 function normalizeSet(raw: unknown): SetEntry | null {
   if (!isObject(raw) || typeof raw.exerciseId !== "string") return null;
-  const { measure, ...s } = raw as Partial<SetEntry>;
+  const { measure, stance, beltless, straps, kneeGear, ...s } = raw as Partial<SetEntry>;
   return {
     ...s,
     id: typeof s.id === "string" ? s.id : "",
@@ -50,7 +50,21 @@ function normalizeSet(raw: unknown): SetEntry | null {
     intensityType: INTENSITY.includes(s.intensityType as IntensityType) ? (s.intensityType as IntensityType) : "none",
     intensityValue: finite(s.intensityValue) ? s.intensityValue : null,
     ...(measure === "reps" || measure === "seconds" ? { measure } : {}),
+    ...(stance === "conventional" || stance === "sumo" ? { stance } : {}),
+    ...(typeof beltless === "boolean" ? { beltless } : {}),
+    ...(typeof straps === "boolean" ? { straps } : {}),
+    ...(typeof kneeGear === "string" ? { kneeGear } : {}),
   };
+}
+
+/** False when a set holds a value of a kind it cannot have. Null or missing is just unset. */
+function setIntact(raw: unknown): boolean {
+  const set = normalizeSet(raw) as Record<string, unknown> | null;
+  if (set === null) return false;
+  const given = raw as Record<string, unknown>;
+  return ["weight", "reps", "intensityValue", "measure", "stance", "beltless", "straps", "kneeGear"].every(
+    (key) => given[key] === undefined || given[key] === null || given[key] === set[key],
+  );
 }
 
 export function normalizeDay(raw: unknown): DayLog {
@@ -177,7 +191,7 @@ const listIntact = (raw: unknown, ok: (item: unknown) => boolean) => Array.isArr
 const WORKOUT: Codec = {
   empty: emptyDay,
   normalize: normalizeDay,
-  intact: (raw) => isObject(raw) && listIntact(raw.sets, (s) => normalizeSet(s) !== null),
+  intact: (raw) => isObject(raw) && listIntact(raw.sets, setIntact),
 };
 
 const FOOD_DAY: Codec = {

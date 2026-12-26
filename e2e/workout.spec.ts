@@ -87,3 +87,12 @@ test("the day moves on at midnight, unless another day was picked", async ({ pag
   await page.clock.runFor(24 * 60 * 60 * 1000);
   await expect(page.locator(".date-label, .datebar").first()).toContainText("October 1");
 });
+
+test("editing a set keeps recorded gear the form does not offer", async ({ page }) => {
+  await openWith(page, { "ironlog.days": { [TODAY]: workout(set({ id: "a", weight: 120, straps: true, stance: "sumo", kneeGear: "Wraps" })) } });
+  await page.getByRole("button", { name: /^Edit set/ }).click();
+  const editor = page.getByRole("dialog").or(page.locator(".card", { hasText: "Edit set" })).last();
+  await editor.getByLabel(/^Weight/).fill("125");
+  await page.getByRole("button", { name: /^Save/ }).click();
+  await expect.poll(async () => (await record(page, `workout/${TODAY}`)).sets[0]).toMatchObject({ weight: 125, straps: true, stance: "sumo", kneeGear: "Wraps" });
+});

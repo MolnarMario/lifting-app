@@ -7,8 +7,8 @@ import { codecFor } from "./normalize.ts";
 import { noteHandled, OLD_KEYS } from "./migrate.ts";
 
 /**
- * Getting data out, and clearing it, when the app itself will not run. Works on
- * the raw records, since reading them the normal way may be what broke.
+ * Getting data out, and clearing it. Works on the raw records and needs nothing
+ * else to run, since reading them the normal way may be what broke.
  */
 
 export const SECTIONS: Record<Section, string> = {
@@ -17,8 +17,12 @@ export const SECTIONS: Record<Section, string> = {
   exercises: "Your exercises and maxes",
 };
 
-/** Saves everything to a file, including edits that were never written. False when the database could not be read. */
-export async function rescueToFile(): Promise<boolean> {
+/**
+ * Saves everything to a file: what the database holds right now, whichever tab
+ * saved it, with this tab's unsaved edits on top. False when the database could
+ * not be read, so the file may not be complete.
+ */
+export async function saveBackup(): Promise<boolean> {
   const fresh: StoredRecord[] = [];
   const unreadable = new Map<string, unknown>();
   let complete = true;

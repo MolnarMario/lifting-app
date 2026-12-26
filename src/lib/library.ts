@@ -1,6 +1,6 @@
 import { DEFAULT_EXERCISES } from "../data/exercises.ts";
 import { slugify, uid } from "./format.ts";
-import type { DayLog, Exercise } from "./types.ts";
+import type { DayLog, Exercise, SetEntry } from "./types.ts";
 
 export interface Library {
   /** What the pickers offer. */
@@ -64,15 +64,28 @@ export function separateExercises(records: Map<string, unknown>, here: Exercise[
     taken.add(id);
     renamed.set(exercise.id, id);
   }
-  if (renamed.size === 0) return records;
+  // Older sets do not say whether they count reps or seconds; their own
+  // exercise does. Where the one they join says otherwise, it is written down.
+  const measures = new Map<string, "reps" | "seconds">();
+  for (const exercise of arriving) {
+    const joins = here.find((e) => e.id === (renamed.get(exercise.id) ?? exercise.id));
+    if (joins && (joins.timed ?? false) !== (exercise.timed ?? false)) {
+      measures.set(exercise.id, exercise.timed ? "seconds" : "reps");
+    }
+  }
+  if (renamed.size === 0 && measures.size === 0) return records;
 
+  const rewrite = (s: SetEntry): SetEntry => {
+    const measure = s.measure ?? measures.get(s.exerciseId);
+    return { ...s, exerciseId: renamed.get(s.exerciseId) ?? s.exerciseId, ...(measure ? { measure } : {}) };
+  };
   const out = new Map(records);
   const exercises = arriving.map((e) => ({ ...e, id: renamed.get(e.id) ?? e.id }));
   out.set("doc/exercises", exercises.filter((e, i) => exercises.findIndex((other) => other.id === e.id) === i));
   for (const [id, value] of records) {
     if (!id.startsWith("workout/")) continue;
     const day = value as DayLog;
-    out.set(id, { ...day, sets: day.sets.map((s) => ({ ...s, exerciseId: renamed.get(s.exerciseId) ?? s.exerciseId })) });
+    out.set(id, { ...day, sets: day.sets.map(rewrite) });
   }
   return out;
 }

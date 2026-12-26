@@ -135,6 +135,8 @@ export interface StoreStatus {
   conflicts: Conflict[];
   /** Records with parts that could not be read. The originals are kept. */
   damaged: string[];
+  /** Goes up whenever what the store notes about itself, such as a finished import, may have changed. */
+  notes: number;
 }
 
 interface Entry {
@@ -150,6 +152,8 @@ interface Entry {
   taken: Record<string, number>;
   /** The state now being written. */
   sent?: { edit: number; value: unknown };
+  /** States put aside since `base`. Where tabs cannot tell whether another is still open, one may have saved them. */
+  aside: { edit: number; value: unknown }[];
 }
 
 export type Kind = "workout" | "food" | "doc";
@@ -190,6 +194,15 @@ const SECTIONS: Section[] = ["workouts", "food", "exercises"];
 
 const generationIn = (record: StoredRecord | undefined): Generation =>
   isObject(record?.value) ? (record.value as Generation) : {};
+/** Like `remaining`, for an edit this tab still holds itself. */
+function ownRemaining(entry: Entry, seen: Record<string, number> | undefined, tab: string): { base: unknown } | null {
+  const saved = seen?.[tab] ?? 0;
+  // Not past what `base` already includes: nobody else has saved any of it.
+  if (saved <= (entry.seen[tab] ?? 0)) return { base: entry.base };
+  if (saved >= entry.edit) return null;
+  return { base: entry.aside.filter((state) => state.edit <= saved).at(-1)?.value ?? entry.base };
+}
+
 const markFor = (generation: Generation, id: string) => generation[sectionOf(id)] ?? null;
 
 /** The record that says these sections start afresh. */
@@ -279,7 +292,7 @@ export class RecordStore {
   private views: Views = { workout: {}, food: {}, doc: {} as DocTypes };
   private listeners = new Map<string, Set<() => void>>();
   private status: StoreStatus = {
-    unsaved: [], error: null, unopened: false, copyFailed: false, conflicts: [], damaged: [],
+    unsaved: [], error: null, unopened: false, copyFailed: false, conflicts: [], damaged: [], notes: 0,
   };
   private failed = false;
   /** Database work runs one job at a time, so a reload never races a write's follow-up. */
@@ -340,6 +353,7 @@ export class RecordStore {
     this.rebuildViews();
     this.setStatus({
       unopened: false,
+      notes: this.status.notes + 1,
       conflicts: [...this.status.conflicts.filter((c) => kept(c.recordId)), ...conflicts],
     });
   }
@@ -383,7 +397,7 @@ export class RecordStore {
     const existing = this.entries.get(id);
     if (existing) return existing;
     const value = codecFor(id)!.empty();
-    return { base: value, rev: null, seen: {}, value, dirty: false, edit: 0, taken: {} };
+    return { base: value, rev: null, seen: {}, value, dirty: false, edit: 0, taken: {}, aside: [] };
   }
 
   private outstanding(): boolean {
@@ -557,7 +571,8 @@ export class RecordStore {
           const change = copying ? copy.records.get(id) : undefined;
           let value = change ? applyCopy(id, saved, change, conflicts) : saved;
           const own = mine.get(id);
-          if (own) value = combine(id, own.base, own.value, value, conflicts);
+          const left = own ? ownRemaining(own, record?.seen, this.tab) : null;
+          if (own && left) value = combine(id, left.base, own.value, value, conflicts);
           else if (record ? same(value, saved) : change === undefined) {
             if (record) after.set(id, { ...record, value: saved });
             continue;
@@ -602,6 +617,7 @@ export class RecordStore {
           dirty: !untouched,
           edit: now?.edit ?? 0,
           taken: {},
+          aside: [],
         });
       }
       if (copy === null && this.entries.get(id)?.value !== now?.value) this.show(id);
@@ -642,8 +658,7 @@ export class RecordStore {
       // The other tab has done the copying this one was still to do.
       if (this.copy !== null && record.id === `meta/${this.copy.metaKey}`) this.copy = null;
       this.accept(record);
-      // A fresh status object, so whoever reads a note from it looks again.
-      this.setStatus({});
+      this.noteChanged();
     }
     for (const id of ids) {
       if (codecFor(id) === null) continue;
@@ -655,14 +670,17 @@ export class RecordStore {
       const saved = readValue(id, record);
       const change = this.copy?.records.get(id);
       const theirs = change ? applyCopy(id, saved, change) : saved;
-      if (!record && !entry.dirty && !change) this.entries.delete(id);
+      const left = entry.dirty ? ownRemaining(entry, record?.seen, this.tab) : null;
+      if (!record && !left && !change) this.entries.delete(id);
       else {
         this.entries.set(id, {
           ...entry,
           base: theirs,
           rev: record?.rev ?? null,
           seen: record?.seen ?? {},
-          value: entry.dirty ? combine(id, entry.base, entry.value, theirs, conflicts) : theirs,
+          value: left ? combine(id, left.base, entry.value, theirs, conflicts) : theirs,
+          dirty: left !== null,
+          aside: [],
         });
       }
       this.show(id);
@@ -734,7 +752,13 @@ export class RecordStore {
     const record = { id: `meta/${key}`, rev: uid(), value };
     await this.enqueue(() => this.backend.commit([], () => ({ put: [record] })));
     this.meta.set(key, record);
+    this.noteChanged();
     this.options.channel?.post([record.id]);
+  }
+
+  /** For whoever shows something that depends on the notes, or on the older storage beside them. */
+  noteChanged(): void {
+    this.setStatus({ notes: this.status.notes + 1 });
   }
 
   /** Swaps everything for the given records, in one transaction. */
@@ -791,7 +815,7 @@ export class RecordStore {
     if (codecFor(record.id) === null) return;
     const value = readValue(record.id, record);
     this.entries.set(record.id, {
-      base: value, rev: record.rev, seen: record.seen ?? {}, value, dirty: false, edit: 0, taken: {},
+      base: value, rev: record.rev, seen: record.seen ?? {}, value, dirty: false, edit: 0, taken: {}, aside: [],
     });
   }
 
@@ -872,6 +896,11 @@ export class RecordStore {
 
   private stashDirty(): void {
     const edits = this.waiting();
+    for (const [id, e] of this.entries) {
+      if (e.dirty && e.aside.at(-1)?.edit !== e.edit) {
+        this.entries.set(id, { ...e, aside: [...e.aside, { edit: e.edit, value: e.value }] });
+      }
+    }
     this.options.stash?.save(edits);
     this.stashed = edits.length > 0;
   }

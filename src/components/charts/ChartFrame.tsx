@@ -18,10 +18,12 @@ export interface TableRow {
 
 export interface ChartTable {
   head: string[];
-  /** Called only once the table is opened, so a closed one costs nothing. */
+  /** Oldest first, as the chart draws them. Called only once the table is opened, so a closed one costs nothing. */
   rows: () => TableRow[];
   /** Makes the first cell of rows with a day a button that opens it. */
   onOpenDay?: (day: string) => void;
+  /** For rows that are not in order of time: shown as given instead of newest first. */
+  fixedOrder?: boolean;
 }
 
 interface Props {
@@ -109,7 +111,7 @@ function Pages({ title, table }: { title: string; table: ChartTable }) {
   const [page, setPage] = useState(0);
   const rows = useMemo(() => {
     const all = table.rows();
-    return all.some((row) => row.day !== undefined) ? all.reverse() : all;
+    return table.fixedOrder ? all : all.reverse();
   }, [table]);
   const pages = Math.max(1, Math.ceil(rows.length / PAGE));
   const at = Math.min(page, pages - 1);

@@ -211,8 +211,11 @@ export function SetLogger({
 
     if (editing) {
       // Built from scratch around the ids: anything carried over from the old set
-      // could belong to the exercise it used to be.
-      onUpdate({ id: editing.id, groupId: editing.groupId, ...buildBase() });
+      // could belong to the exercise it used to be. If it still is that exercise,
+      // gear the form does not offer for it is part of the record and stays.
+      const { stance, beltless, straps, kneeGear } = editing;
+      const recorded = ownExercise ? { stance, beltless, straps, kneeGear } : {};
+      onUpdate({ id: editing.id, groupId: editing.groupId, ...recorded, ...buildBase() });
       return;
     }
 

@@ -284,6 +284,7 @@ export function TrendsPane({ days, goals, unit, today, onOpenDay, onOpenGoals }:
         summary="Average daily grams per macro against the configured goal."
         table={{
           head: ["Macro", "Average (g)", "Goal (g)"],
+          fixedOrder: true,
           rows: () => averages.map((m) => ({ cells: [MACRO_LABEL[m.macro], num(m.average), m.goal ?? "—"] })),
         }}
         empty={hasFood ? null : "Log a day of food to see your averages."}

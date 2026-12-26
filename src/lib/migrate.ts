@@ -416,6 +416,13 @@ interface SavedRecord {
   value: unknown;
 }
 
+/** A note can come from a backup file, so its shape is checked like any other data. */
+function asCopied(raw: unknown): Copied | undefined {
+  if (!isObject(raw) || typeof raw.signature !== "string" || !isObject(raw.source)) return undefined;
+  const source = Object.entries(raw.source).filter((e): e is [string, string] => typeof e[1] === "string");
+  return { signature: raw.signature, source: Object.fromEntries(source) };
+}
+
 const COPY_KEYS = ["ironlog.days", "ironlog.food.v1", "ironlog.custom", "ironlog.removed", "ironlog.maxes"] as const;
 
 /** Splits the previous release's keys into records. Days and maxes in the original build's shape are left for the import. */
@@ -481,7 +488,7 @@ export function planCopyForward(
   read: ReadRaw = readLocal,
 ): { plan: CopyPlan | null; damaged: string[] } {
   const signature = COPY_KEYS.map((key) => hash(read(key) ?? "")).join("|");
-  const before = getMeta(COPIED) as Copied | undefined;
+  const before = asCopied(getMeta(COPIED));
   const now = planCopy(read);
   if (before?.signature === signature) return { plan: null, damaged: now.damaged };
   if (before === undefined && COPY_KEYS.every((key) => read(key) === null)) return { plan: null, damaged: [] };
@@ -521,7 +528,7 @@ export const OLD_KEYS = {
  */
 export function noteHandled(latest: Map<string, StoredRecord>, keys: readonly string[], read: ReadRaw = readLocal): StoredRecord {
   const id = `meta/${COPIED}`;
-  const source = { ...(latest.get(id)?.value as Copied | undefined)?.source };
+  const source = { ...asCopied(latest.get(id)?.value)?.source };
   for (const key of keys) {
     const raw = read(key);
     if (raw !== null) source[key] = raw;
@@ -548,10 +555,13 @@ export async function restoreOriginals(
   meta: Record<string, unknown>,
 ): Promise<void> {
   if (store.getMeta(COPIED) !== undefined || ORIGINAL_KEYS.some((key) => readLocal(key) !== null)) return;
-  for (const key of [COPIED, IMPORTED]) if (meta[key] !== undefined) await store.writeMeta(key, meta[key]);
+  const copied = asCopied(meta[COPIED]);
+  if (copied) await store.writeMeta(COPIED, copied);
+  if (isObject(meta[IMPORTED])) await store.writeMeta(IMPORTED, meta[IMPORTED]);
   for (const key of ORIGINAL_KEYS) {
     if (originals[key] !== undefined) window.localStorage.setItem(key, originals[key]);
   }
+  store.noteChanged();
 }
 
 // --- the original build ------------------------------------------------------

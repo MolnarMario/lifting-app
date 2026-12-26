@@ -256,3 +256,42 @@ test("a tab that fails after another was opened still hands its edits over", asy
   await expect(other.locator(".mc-tval").first()).toContainText("250");
   await expect.poll(async () => (await record(other, `food/${dayKey()}`))?.water).toBe(250);
 });
+
+test("a backup holds what another tab saved, heard of or not", async ({ page, context }) => {
+  await page.addInitScript(() => {
+    delete (window as any).BroadcastChannel;
+  });
+  await openWith(page);
+  const other = await context.newPage();
+  await other.route(/^https?:\/\/(?!localhost)/, (route) => route.abort());
+  await other.goto("/");
+  await tab(other, "Food");
+  await other.getByRole("button", { name: "+250" }).click();
+  await expect.poll(async () => (await record(other, `food/${dayKey()}`))?.water).toBe(250);
+
+  await page.getByRole("button", { name: "Backup and restore" }).click();
+  const [file] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download a backup" }).click()]);
+  const saved = JSON.parse(readFileSync(await file.path(), "utf8"));
+  expect(saved.records.find((r: { id: string }) => r.id === `food/${dayKey()}`)?.value.water).toBe(250);
+});
+
+test("a restored backup offers the old data it carried, without a reload", async ({ page, browser }) => {
+  await openWith(page, LEGACY);
+  const [file] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download it" }).click()]);
+  const path = await file.path();
+
+  const context = await browser.newContext();
+  const fresh = await context.newPage();
+  await fresh.route(/^https?:\/\/(?!localhost)/, (route) => route.abort());
+  await fresh.goto("/");
+  await expect(fresh.getByRole("tab", { name: "Workout", exact: true })).toBeVisible();
+  await expect(fresh.getByRole("button", { name: "Not now" })).toHaveCount(0);
+  await fresh.getByRole("button", { name: "Backup and restore" }).click();
+  await fresh.locator('input[type="file"]').setInputFiles(path);
+  await fresh.getByRole("button", { name: "Add what is missing here" }).click();
+  await expect(fresh.getByText("Restored everything that was missing.")).toBeVisible();
+  await fresh.keyboard.press("Escape");
+  await fresh.getByRole("button", { name: "Import", exact: true }).click();
+  await expect(fresh.getByText(/Imported 1 day and 1 set/)).toBeVisible();
+  await context.close();
+});

@@ -192,6 +192,17 @@ const LEGACY: Saved = {
   check("cleared workouts stay cleared, the rest is still copied", [Object.keys(store.view("workout")), store.view("doc").maxes.squat], [[], 180]);
 }
 
+{
+  // Notes of the wrong shape, as an edited backup could bring in.
+  const saved: Saved = { "ironlog.days": { "2026-10-01": NEW_DAY } };
+  for (const value of [{}, null, "x", { signature: "s", source: { "ironlog.days": 5 } }]) {
+    const backend = new MemoryBackend();
+    backend.records.set("meta/copied", { id: "meta/copied", rev: "r", value });
+    const { store, ok } = await start(saved, backend);
+    check("a malformed note does not stop the store from opening", [ok, store.view("workout")["2026-10-01"]?.sets.length], [true, 1]);
+  }
+}
+
 // --- the original build's data, imported when asked ----------------------------
 
 {

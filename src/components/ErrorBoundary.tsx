@@ -1,7 +1,8 @@
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
+import { BackupButton } from "./BackupButton";
 import { ConfirmButton } from "./ConfirmButton";
-import { SECTIONS, clearEverything, clearSection, rescueToFile } from "../lib/reset";
+import { SECTIONS, clearEverything, clearSection } from "../lib/reset";
 import type { Section } from "../lib/records";
 
 interface Props {
@@ -56,22 +57,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <button className="btn btn-primary" onClick={() => window.location.reload()}>
               Reload
             </button>
-            <button
-              className="btn btn-ghost"
-              onClick={() => {
-                rescueToFile().then(
-                  (complete) =>
-                    this.setState({
-                      problem: complete
-                        ? ""
-                        : "The file was saved, but the browser's database could not be read, so it may not hold everything. Reload and try again before clearing anything.",
-                    }),
-                  (cause: unknown) => this.setState({ problem: `No file was saved: ${String(cause)}` }),
-                );
-              }}
-            >
-              Download my data
-            </button>
+            <BackupButton className="btn btn-ghost">Download my data</BackupButton>
           </div>
           {problem !== "" && (
             <p className="hint" role="alert">

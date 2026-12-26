@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { TriangleAlert } from "lucide-react";
-import { downloadBackup } from "./DataModal";
+import { BackupButton } from "./BackupButton";
 import { useStoreStatus } from "../hooks/useRecords";
 import { appStore, unreadableKeys } from "../lib/appStore";
 import { describeChange, describeRecord } from "../lib/describe";
@@ -39,9 +39,9 @@ export function StoreBanners() {
               <button className="btn btn-primary" onClick={() => void appStore().flush()}>
                 Try again
               </button>
-              <button className="btn btn-ghost" onClick={downloadBackup}>
+              <BackupButton className="btn btn-ghost">
                 Download a backup
-              </button>
+              </BackupButton>
             </>
           }
         >
@@ -92,9 +92,9 @@ export function StoreBanners() {
           tone="alert"
           actions={
             <>
-              <button className="btn btn-primary" onClick={downloadBackup}>
+              <BackupButton className="btn btn-primary">
                 Download a backup
-              </button>
+              </BackupButton>
               <button className="btn btn-ghost" onClick={() => setReadabilityNoted(true)}>
                 Dismiss
               </button>
@@ -128,9 +128,12 @@ export function ImportBanner() {
 
 /** Offers the original build's data, and reports how bringing it in went. */
 function ImportOffer() {
-  // Reading it again after every save would be wasted work: only an import
-  // changes the answer, and the status changes with that.
-  const [offered, setOffered] = useState(() => migrationAvailable(appStore()));
+  // Reading it again after every save would be wasted work: only the store's
+  // notes, and a restore that brings old data back, change the answer.
+  const { notes } = useStoreStatus();
+  const available = useMemo(() => migrationAvailable(appStore()), [notes]);
+  const [dismissed, setDismissed] = useState(false);
+  const offered = available && !dismissed;
   const [report, setReport] = useState<MigrationReport | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -138,7 +141,6 @@ function ImportOffer() {
     setBusy(true);
     const result = await runMigration(appStore());
     setReport(result);
-    setOffered(!result.ran && migrationAvailable(appStore()));
     setBusy(false);
   }
 
@@ -159,10 +161,10 @@ function ImportOffer() {
               <button className="btn btn-primary" disabled={busy} onClick={() => void run()}>
                 {busy ? "Importing…" : report === null ? "Import" : "Try again"}
               </button>
-              <button className="btn btn-ghost" onClick={downloadBackup}>
+              <BackupButton className="btn btn-ghost">
                 Download it
-              </button>
-              <button className="btn btn-ghost" onClick={() => setOffered(false)}>
+              </BackupButton>
+              <button className="btn btn-ghost" onClick={() => setDismissed(true)}>
                 Not now
               </button>
             </>

@@ -98,6 +98,14 @@ check("a serving size on a joined line is still read", [
   servingOf("Nutrition per 30 g serving\nCalories 120"),
 ], [["serving", 55], ["serving", 30], ["serving", 30]]);
 
+check("a serving size on the calorie row is not its value", [
+  "Calories per 30 g serving 120", "Calories per serving (30 g) 120", "Calories per 30 g serving\n120",
+].map((row) => macros(`${row}\nTotal Fat 3 g\nProtein 6 g`)), Array(3).fill([400, 20, 0, 10, 0]));
+check("nor is a nutrient's own amount the serving", servingOf("Calories 120\nTotal Fat per serving 3 g"), ["serving", null]);
+check("energy per serving is compared like for like",
+  parseLabel("per portie (30 g)\nValoare energetica 502 kJ / 120 kcal\nGrasimi 6 g\nGlucide 13,5 g\nProteine 3 g").warnings,
+  ["The label is per 30 g serving; the values below were rescaled to 100."]);
+
 // --- two columns: per 100 g and per portion ----------------------------------
 
 const twoColumn = `
